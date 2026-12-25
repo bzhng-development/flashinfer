@@ -36,6 +36,12 @@ class RoutingMethodType(IntEnum):
     LogitBiasSigmoidRenorm = (11,)
     # LogitBiasSigmoid: TopK(logits + bias) -> Sigmoid(logits) -> Scale (no renormalization)
     LogitBiasSigmoid = (12,)
+    # SqrtSoftplusBiasRenorm: TopK(sqrt(softplus(logits)) + bias) -> sqrt(softplus(logits)) ->
+    # Renormalize -> Scale (DeepSeek-V4; routeScale=routed_scaling_factor, epsilon=1e-20)
+    SqrtSoftplusBiasRenorm = (13,)
+    # SqrtSoftplusBias: TopK(sqrt(softplus(logits)) + bias) -> sqrt(softplus(logits)) -> Scale
+    # (no renormalization)
+    SqrtSoftplusBias = (14,)
 
     # Eval-safe repr (``RoutingMethodType.Default`` rather than IntEnum's default
     # ``<RoutingMethodType.Default: 0>``) so configs that embed this member

@@ -305,6 +305,28 @@ def test_sigmoid_routing(
                 },
                 id="LogitBiasSigmoid_128e_top6",
             ),
+            pytest.param(
+                {
+                    "num_experts": 384,
+                    "top_k": 6,
+                    "padding": 8,
+                    "n_groups": None,
+                    "top_k_groups": None,
+                    "routed_scaling": 1.5,
+                    "has_routing_bias": True,
+                    "routing_method_type": RoutingMethodType.SqrtSoftplusBiasRenorm,
+                    "compatible_moe_impls": [
+                        FP8PerTensorMoe,
+                        FP8BlockScaleMoe,
+                        FP4Moe,
+                        BF16Moe,
+                        MxInt4BlockScaleMoe,
+                    ],
+                    "compatible_intermediate_size": [768],
+                    "enable_autotune": True,
+                },
+                id="SqrtSoftplusBiasRenorm_384e_top6",
+            ),
         ],
         "weight_processing": [
             pytest.param(
@@ -2702,6 +2724,22 @@ def test_topk_sigmoid_weights_are_unnormalized(num_tokens):
             },
             id="LogitBiasSigmoid_128e",
         ),
+        pytest.param(
+            {
+                "num_experts": 256,
+                "top_k": 6,
+                "padding": 8,
+                "n_groups": None,
+                "top_k_groups": None,
+                "routed_scaling": 1.5,
+                "has_routing_bias": True,
+                "routing_method_type": RoutingMethodType.SqrtSoftplusBias,
+                "compatible_moe_impls": [FP8BlockScaleMoe],
+                "compatible_intermediate_size": [512],
+                "enable_autotune": False,
+            },
+            id="SqrtSoftplusBias_256e",
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -3732,6 +3770,7 @@ def test_fused_shared_experts_reject_non_deepseek_routing():
             RoutingMethodType.Renormalize,
             RoutingMethodType.LogitBiasSigmoidRenorm,
             RoutingMethodType.LogitBiasSigmoid,
+            RoutingMethodType.SqrtSoftplusBiasRenorm,
         ):
             with pytest.raises(ValueError, match=r"only supported .* DeepSeekV3"):
                 op(

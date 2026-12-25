@@ -70,6 +70,12 @@ enum class RoutingMethodType : int64_t {
   LogitBiasSigmoidRenorm = 11,
   // LogitBiasSigmoid: TopK(logits + bias) -> Sigmoid(logits) -> Scale (no renormalization)
   LogitBiasSigmoid = 12,
+  // SqrtSoftplusBiasRenorm: TopK(sqrt(softplus(logits)) + bias) -> sqrt(softplus(logits)) ->
+  // Renormalize -> Scale (DeepSeek-V4; routeScale=routed_scaling_factor, epsilon=1e-20)
+  SqrtSoftplusBiasRenorm = 13,
+  // SqrtSoftplusBias: TopK(sqrt(softplus(logits)) + bias) -> sqrt(softplus(logits)) -> Scale
+  // (no renormalization)
+  SqrtSoftplusBias = 14,
 };
 
 inline int32_t maybeGetMinTokenCount(int32_t numPaddedTokens, int32_t hiddenSize,
@@ -105,6 +111,10 @@ inline std::string serializeMoeRoutingMethodType(RoutingMethodType routingMethod
       return "LogitBiasSigmoidRenorm";
     case RoutingMethodType::LogitBiasSigmoid:
       return "LogitBiasSigmoid";
+    case RoutingMethodType::SqrtSoftplusBiasRenorm:
+      return "SqrtSoftplusBiasRenorm";
+    case RoutingMethodType::SqrtSoftplusBias:
+      return "SqrtSoftplusBias";
     default:
       return "InvalidRountingMethod";  // TODO throw error
   };

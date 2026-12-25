@@ -4734,7 +4734,11 @@ class Fp8BlockScaleLauncher : public FusedMoeLauncher {
                static_cast<RoutingMethodType>(routing_method_type) ==
                    RoutingMethodType::LogitBiasSigmoidRenorm ||
                static_cast<RoutingMethodType>(routing_method_type) ==
-                   RoutingMethodType::LogitBiasSigmoid) {
+                   RoutingMethodType::LogitBiasSigmoid ||
+               static_cast<RoutingMethodType>(routing_method_type) ==
+                   RoutingMethodType::SqrtSoftplusBiasRenorm ||
+               static_cast<RoutingMethodType>(routing_method_type) ==
+                   RoutingMethodType::SqrtSoftplusBias) {
       TVM_FFI_ICHECK(args->top_k <= 32 && args->top_k > 0)
           << "Current routing kernel (no groups) only supports top_k<=32 && top_k>0.";
     } else if (static_cast<RoutingMethodType>(routing_method_type) == RoutingMethodType::Llama4) {

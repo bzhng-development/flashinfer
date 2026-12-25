@@ -2811,6 +2811,37 @@ def routing_reference_logit_bias_sigmoid(
     return permute_info, scores
 
 
+def routing_reference_sqrt_softplus_bias(
+    expert_logits,
+    routing_bias,
+    top_k,
+    num_experts,
+    padding,
+    routed_scaling_factor,
+    renormalize,
+):
+    """TopK(sqrt(softplus(logits)) + bias) -> sqrt(softplus(logits)) [-> Renormalize] -> Scale
+    reference (SqrtSoftplusBiasRenorm / SqrtSoftplusBias, DeepSeek-V4).
+    The bias is added to the scores for expert selection only; the weights are the
+    un-biased scores, optionally divided by (their sum + 1e-20), times
+    routed_scaling_factor.
+    """
+    raw_scores = torch.nn.functional.softplus(expert_logits.float()).sqrt()
+    _, topk_idx = torch.topk(raw_scores + routing_bias.float(), k=top_k, dim=-1)
+
+    raw_weights = raw_scores.gather(-1, topk_idx)
+    if renormalize:
+        raw_weights = raw_weights / (raw_weights.sum(dim=-1, keepdim=True) + 1e-20)
+    if routed_scaling_factor is not None:
+        raw_weights = raw_weights * routed_scaling_factor
+    raw_weights = raw_weights.to(expert_logits.dtype)
+
+    scores = torch.zeros_like(raw_scores, dtype=expert_logits.dtype)
+    scores.scatter_(1, topk_idx, raw_weights)
+    permute_info = routing_reference(scores, top_k, padding)
+    return permute_info, scores
+
+
 def check_accuracy(a, b, atol, rtol, percent):
     """Unified accuracy checking function with detailed error reporting."""
     if not torch.isfinite(a).all():
@@ -4197,6 +4228,19 @@ def run_moe_test(
             padding,
             routed_scaling,
             renormalize=routing_method_type == RoutingMethodType.LogitBiasSigmoidRenorm,
+        )
+    elif routing_method_type in (
+        RoutingMethodType.SqrtSoftplusBiasRenorm,
+        RoutingMethodType.SqrtSoftplusBias,
+    ):
+        permute_info, scores = routing_reference_sqrt_softplus_bias(
+            expert_logits,
+            routing_bias,
+            top_k,
+            num_experts,
+            padding,
+            routed_scaling,
+            renormalize=routing_method_type == RoutingMethodType.SqrtSoftplusBiasRenorm,
         )
     elif routing_method_type == RoutingMethodType.TopKSigmoid:
         permute_info, scores = routing_reference_topk_sigmoid(

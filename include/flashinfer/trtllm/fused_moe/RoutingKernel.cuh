@@ -151,6 +151,12 @@ static __device__ inline float sigmoid_accurate(float x) { return 0.5f * tanhf(0
 /// sigmoid_accurate returns 0 there, while sigmoid(-20) is still 2.06e-9.
 static __device__ inline float sigmoid_exp(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+/// sqrt(softplus(x)) with softplus(x) = log(1 + exp(x)) = max(x, 0) + log1p(exp(-|x|)), which
+/// neither overflows for large x nor cancels for very negative x.
+static __device__ inline float sqrt_softplus(float x) {
+  return sqrtf(fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x))));
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <typename T>

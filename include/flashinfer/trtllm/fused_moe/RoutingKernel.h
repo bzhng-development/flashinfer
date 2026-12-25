@@ -396,20 +396,27 @@ void run(Data const& data, void* stream);
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 enum class RoutingPreprocessType {
-  None,         // No preprocessing before topK
-  Softmax,      // Apply softmax on all expert scores before topK
-  Sigmoid,      // Apply sigmoid(score) for topK selection (no bias)
-  SigmoidBias,  // Apply sigmoid(score) + bias for topK selection (DeepSeek-style)
-  LogitBias,    // Apply score + bias for topK selection (bias in logit space)
+  None,              // No preprocessing before topK
+  Softmax,           // Apply softmax on all expert scores before topK
+  Sigmoid,           // Apply sigmoid(score) for topK selection (no bias)
+  SigmoidBias,       // Apply sigmoid(score) + bias for topK selection (DeepSeek-style)
+  LogitBias,         // Apply score + bias for topK selection (bias in logit space)
+  SqrtSoftplusBias,  // Apply sqrt(softplus(score)) + bias for topK selection (DeepSeek-V4-style)
 };
+
+/// Whether topK selects on a per-expert score plus the routing bias.
+inline bool isBiasPreprocess(RoutingPreprocessType type) {
+  return type == RoutingPreprocessType::SigmoidBias || type == RoutingPreprocessType::LogitBias ||
+         type == RoutingPreprocessType::SqrtSoftplusBias;
+}
 
 enum class RoutingPostprocessType {
   None,                // No postprocessing after topK
   Softmax,             // Apply softmax on top-K scores
   Sigmoid,             // Apply sigmoid on top-K scores (selection ranks the raw logits)
   SumNormalize,        // Normalize top-K scores by their sum
-  ScaledSumNormalize,  // Un-biased sigmoid scores, normalized by sum and scaled (LogitBias:
-                       // normalized only if mNormTopkProb)
+  ScaledSumNormalize,  // Un-biased scores, normalized by sum and scaled (LogitBias and
+                       // SqrtSoftplusBias: normalized only if mNormTopkProb)
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

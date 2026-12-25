@@ -416,7 +416,7 @@ __device__ __forceinline__ void warpExclusiveScan(int32_t val1, int32_t val2, in
 //
 // 1a. Cooperative block kernel — single-block fused kernel for ≤4 tokens and ≤1024 experts,
 //     raw-scores input, ELEMENTWISE preprocess policies only
-//     (None / Sigmoid / SigmoidBias / LogitBias).
+//     (None / Sigmoid / SigmoidBias / LogitBias / SqrtSoftplusBias).
 //
 //     Motivation: routingIndicesBlockKernel runs TopK with one warp per token over
 //     VecSize = MaxNumExperts/32 register-resident candidates. For large-expert tiers
@@ -2300,8 +2300,8 @@ bool launchHistogramScoresKernel(Data const& data, uint32_t maxNumBlocks, uint32
 //
 // The kernel is generic in (PreprocessPolicy, PostprocessPolicy).  The
 // auxiliary smem array is only allocated when the policy pair requires it
-// (today: the ScaledSigmoidPostprocessBase policies, ScaledSumNormalizePostprocess and
-// LogitBiasScaledSumPostprocess — see PolicyPairNeedsAux trait in RoutingCustomPolicy.cuh).
+// (today: the ScaledScorePostprocessBase policies, one per bias preprocess policy —
+// see PolicyPairNeedsAux trait in RoutingCustomPolicy.cuh).
 // Otherwise, the "aux" pointer aliases the "biased" pointer and no extra smem is reserved.
 //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -2812,12 +2812,11 @@ void run(Data const& data, void* stream) {
   // kernel, so this only splits the score selection from permutation. Keep the generic static
   // kernel for smaller batches, expert counts at or below the dyn-block limit, other K ranges,
   // no-op preprocessing, and policy pairs without block-per-token support.
-  // LogitBias is elementwise (score + bias per expert). Its final weights recompute
-  // sigmoid(raw) through the same lane-owned postprocess as SigmoidBias.
+  // The bias policies are elementwise (one score + bias per expert). Their final weights
+  // recompute the un-biased score through the same lane-owned postprocess.
   bool const preprocessIsElementwise = data.mPreprocessType == RoutingPreprocessType::None ||
                                        data.mPreprocessType == RoutingPreprocessType::Sigmoid ||
-                                       data.mPreprocessType == RoutingPreprocessType::SigmoidBias ||
-                                       data.mPreprocessType == RoutingPreprocessType::LogitBias;
+                                       isBiasPreprocess(data.mPreprocessType);
   CoopBlockMode const coopMode = coopBlockKernelMode();
   bool const coopEligible = data.mNumTokens <= BlockKernelMaxNumTokens && preprocessIsElementwise &&
                             dispatchedMaxExperts >= DynBlockKernelMaxNumExperts &&
@@ -2827,10 +2826,10 @@ void run(Data const& data, void* stream) {
   // over tokens sequentially (latency grows linearly with T). Consequently, CoopBlock wins where
   // BlockKernel's per-warp register pressure is high relative to T (measured on B200 via CUPTI):
   //   - T == 1: tiers in (512, 1024] for all elementwise policies, plus 512-expert SigmoidBias
-  //   - T == 2: tiers >= 896 with 64-bit float TopK keys (Sigmoid/SigmoidBias/LogitBias,
+  //   - T == 2: tiers >= 896 with 64-bit float TopK keys (Sigmoid and the bias policies,
   //     or None + fp32)
   //   - T == 3: SigmoidBias on 1024-expert tiers (any dtype) or >= 896-expert tiers with bf16.
-  //     LogitBias stays on the block kernel here until it is measured.
+  //     LogitBias and SqrtSoftplusBias stay on the block kernel here until they are measured.
   //   - T == 4: SigmoidBias + bf16 on 1024-expert tiers with K <= 24. In auto mode, K 9..16
   //     runs split routing because useSplitStaticBoundary takes precedence over this rule, and
   //     K 17..24 uses the cooperative kernel. Other T==4 stay on split/static block.
@@ -2860,16 +2859,14 @@ void run(Data const& data, void* stream) {
       coopEligible && useStaticBlock &&
       (coopMode == CoopBlockMode::kOn || (coopMode == CoopBlockMode::kAuto && coopBeatsBlock));
   // The dyn-block kernel's single CTA walks every token. For the bias policies (SigmoidBias,
-  // LogitBias) above 256 experts, one score block per token plus the post-TopK pipeline (the split
-  // path below) is faster once tokens * experts exceeds 4096: on GB300, 384 experts / top-8 at 16
-  // tokens 6.4 -> 5.7 us, 512 experts / top-22 at 16 tokens 10.8 -> 6.8 us. The cooperative kernel
-  // only covers T <= 4, where tokens * experts is at most 4096, so this split does not overlap it.
-  bool const biasPolicyPrefersSplit = smMajor >= 9 &&
-                                      (data.mPreprocessType == RoutingPreprocessType::SigmoidBias ||
-                                       data.mPreprocessType == RoutingPreprocessType::LogitBias) &&
-                                      policySupportsBlockPerToken &&
-                                      data.mNumExperts > NumExperts256Experts &&
-                                      data.mNumTokens * data.mNumExperts > 4096;
+  // LogitBias, SqrtSoftplusBias) above 256 experts, one score block per token plus the post-TopK
+  // pipeline (the split path below) is faster once tokens * experts exceeds 4096: on GB300, 384
+  // experts / top-8 at 16 tokens 6.4 -> 5.7 us, 512 experts / top-22 at 16 tokens 10.8 -> 6.8 us.
+  // The cooperative kernel only covers T <= 4, where tokens * experts is at most 4096, so this
+  // split does not overlap it.
+  bool const biasPolicyPrefersSplit =
+      smMajor >= 9 && isBiasPreprocess(data.mPreprocessType) && policySupportsBlockPerToken &&
+      data.mNumExperts > NumExperts256Experts && data.mNumTokens * data.mNumExperts > 4096;
   bool const useDynBlock = !useStaticBlock && data.mNumTokens <= DynBlockKernelMaxNumTokens &&
                            dispatchedMaxExperts <= DynBlockKernelMaxNumExperts &&
                            !biasPolicyPrefersSplit;
@@ -2905,7 +2902,7 @@ void run(Data const& data, void* stream) {
   //   Few experts (E < 160): split when K >= 8 and BS * K >= 1536, where the fused kernel's
   //   per-thread K-sized state dominates (up to 2.4x for E=128, K=22).
   //   Sigmoid+bias policies (DeepSeekV3 nGroup=1, MiniMax2) and logit-space bias policies
-  //   (LogitBiasSigmoid*) with E >= 160: always split.
+  //   (LogitBiasSigmoid*) with E >= 160: always split. SqrtSoftplusBias* follows them.
   //   Other policies with E >= 160: split when BS > 64, or when E >= 512, 10 <= K <= 16 and
   //   BS >= 32. Below that the fused single-cluster kernel is faster than the scores kernel
   //   plus the PDL handoff.
@@ -2944,8 +2941,7 @@ void run(Data const& data, void* stream) {
     if (data.mNumExperts < NumExperts160Experts) {
       return data.mTopK >= 8 && data.mNumTokens * data.mTopK >= 1536;
     }
-    if (data.mPreprocessType == RoutingPreprocessType::SigmoidBias ||
-        data.mPreprocessType == RoutingPreprocessType::LogitBias) {
+    if (isBiasPreprocess(data.mPreprocessType)) {
       return true;
     }
     return data.mNumTokens > 64 || (data.mNumExperts >= 512 && data.mTopK >= 10 &&

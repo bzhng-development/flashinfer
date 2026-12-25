@@ -161,22 +161,31 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
 
     moe::dev::routing::routingCustom::run(routingData, stream);
   } else if (routingMethodType == RoutingMethodType::LogitBiasSigmoidRenorm ||
-             routingMethodType == RoutingMethodType::LogitBiasSigmoid) {
+             routingMethodType == RoutingMethodType::LogitBiasSigmoid ||
+             routingMethodType == RoutingMethodType::SqrtSoftplusBiasRenorm ||
+             routingMethodType == RoutingMethodType::SqrtSoftplusBias) {
     FLASHINFER_CHECK(numFusedSharedExpert == 0, serializeMoeRoutingMethodType(routingMethodType),
                      " routing method does not support fusing shared expert");
     FLASHINFER_CHECK(expertIds != nullptr || routingLogits == nullptr || routingBias != nullptr,
                      serializeMoeRoutingMethodType(routingMethodType),
                      " routing method requires routing_bias when routing from logits");
-    // TopK on logits + bias (bias in logit space); weights are the un-biased sigmoid(logits),
-    // optionally renormalized over the top-K (epsilon = 1e-20), times routedScalingFactor.
+    // LogitBias*: TopK on logits + bias (bias in logit space); weights are the un-biased
+    // sigmoid(logits). SqrtSoftplusBias*: TopK on sqrt(softplus(logits)) + bias; weights are the
+    // un-biased sqrt(softplus(logits)). Both: optionally renormalized over the top-K
+    // (epsilon = 1e-20), times routedScalingFactor.
+    bool const sqrtSoftplus = routingMethodType == RoutingMethodType::SqrtSoftplusBiasRenorm ||
+                              routingMethodType == RoutingMethodType::SqrtSoftplusBias;
     moe::dev::routing::routingCustom::Data routingData;
 
     routingData.mDtypeOutput = btg::Dtype::Bfloat16;
     routingData.mDtypeInput = dtypeLogits;
     routingData.mUsePdl = enable_pdl;
-    routingData.mPreprocessType = moe::dev::routing::RoutingPreprocessType::LogitBias;
+    routingData.mPreprocessType = sqrtSoftplus
+                                      ? moe::dev::routing::RoutingPreprocessType::SqrtSoftplusBias
+                                      : moe::dev::routing::RoutingPreprocessType::LogitBias;
     routingData.mPostprocessType = moe::dev::routing::RoutingPostprocessType::ScaledSumNormalize;
-    routingData.mNormTopkProb = routingMethodType == RoutingMethodType::LogitBiasSigmoidRenorm;
+    routingData.mNormTopkProb = routingMethodType == RoutingMethodType::LogitBiasSigmoidRenorm ||
+                                routingMethodType == RoutingMethodType::SqrtSoftplusBiasRenorm;
     routingData.mPtrRoutingBias = routingBias;
     routingData.mDtypeBias = dtypeBias;
     routingData.mRouteScale = routedScalingFactor;

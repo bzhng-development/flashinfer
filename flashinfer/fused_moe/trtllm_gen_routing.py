@@ -134,6 +134,8 @@ def _check_trtllm_gen_routing_supported(
     if routing_bias is None and routing_method in (
         RoutingMethodType.LogitBiasSigmoidRenorm,
         RoutingMethodType.LogitBiasSigmoid,
+        RoutingMethodType.SqrtSoftplusBiasRenorm,
+        RoutingMethodType.SqrtSoftplusBias,
     ):
         raise ValueError(
             f"{RoutingMethodType(routing_method).name} routing requires routing_bias"
@@ -246,7 +248,9 @@ def trtllm_gen_routing(
         Per-expert routing bias of shape ``(num_experts,)``, ``float32`` or
         ``bfloat16`` (used by DeepSeekV3/MiniMax2-style methods; required by
         ``LogitBiasSigmoidRenorm`` and ``LogitBiasSigmoid``, which add it to the
-        logits for selection only).
+        logits for selection only, and by ``SqrtSoftplusBiasRenorm`` and
+        ``SqrtSoftplusBias``, which add it to ``sqrt(softplus(logits))`` for
+        selection only).
     routing_method : RoutingMethodType
         The routing method to run (all methods except ``Unspecified``).
     top_k : int
@@ -260,7 +264,8 @@ def trtllm_gen_routing(
         Expert-parallel shard description. ``local_num_experts`` defaults to
         ``num_experts``.
     routed_scaling_factor : float
-        Output weight scale (DeepSeekV3/MiniMax2/LogitBiasSigmoid-style methods).
+        Output weight scale (DeepSeekV3/MiniMax2/LogitBiasSigmoid/SqrtSoftplusBias-style
+        methods).
     tile_tokens_dim : int
         Token-tile size the downstream grouped GEMM would use; must be a power
         of two. The permutation/padding outputs depend on it.

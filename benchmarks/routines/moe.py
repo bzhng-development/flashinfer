@@ -123,6 +123,8 @@ _ROUTING_METHOD_NAME_TO_TYPE = {
     "topk_sigmoid": int(RoutingMethodType.TopKSigmoid),
     "logit_bias_sigmoid_renorm": int(RoutingMethodType.LogitBiasSigmoidRenorm),
     "logit_bias_sigmoid": int(RoutingMethodType.LogitBiasSigmoid),
+    "sqrt_softplus_bias_renorm": int(RoutingMethodType.SqrtSoftplusBiasRenorm),
+    "sqrt_softplus_bias": int(RoutingMethodType.SqrtSoftplusBias),
     "hash": -1,
 }
 
@@ -732,6 +734,19 @@ def _reference_routing(
         ids = (logits + routing_bias.float()).topk(top_k, dim=-1).indices
         weights = torch.sigmoid(logits).gather(1, ids)
         if method == RoutingMethodType.LogitBiasSigmoidRenorm:
+            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+        if routed_scaling_factor is not None:
+            weights = weights * routed_scaling_factor
+    elif method in (
+        RoutingMethodType.SqrtSoftplusBiasRenorm,
+        RoutingMethodType.SqrtSoftplusBias,
+    ):
+        if routing_bias is None:
+            raise ValueError(f"{method.name} routing requires a routing bias")
+        scores = torch.nn.functional.softplus(logits).sqrt()
+        ids = (scores + routing_bias.float()).topk(top_k, dim=-1).indices
+        weights = scores.gather(1, ids)
+        if method == RoutingMethodType.SqrtSoftplusBiasRenorm:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
         if routed_scaling_factor is not None:
             weights = weights * routed_scaling_factor

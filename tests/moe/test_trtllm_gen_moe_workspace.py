@@ -123,6 +123,8 @@ def _make_bf16_case(
             RoutingMethodType.MiniMax2,
             RoutingMethodType.LogitBiasSigmoidRenorm,
             RoutingMethodType.LogitBiasSigmoid,
+            RoutingMethodType.SqrtSoftplusBiasRenorm,
+            RoutingMethodType.SqrtSoftplusBias,
         )
         else None
     )

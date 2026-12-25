@@ -25,7 +25,7 @@ Notes on test construction:
 - Logits are positive and tie-free by construction (per-row randperm / 32,
   exactly representable in bfloat16), except in the bias-policy tests below,
   which draw signed logits and redraw rows whose top-k boundary is a tie or
-  near-tie (make_sigmoid_bias_inputs / make_logit_bias_inputs). The shared
+  near-tie (make_score_bias_inputs / make_logit_bias_inputs). The shared
   `routing_reference` oracle ranks the masked dense weight matrix with
   torch.topk, so zero entries would outrank negative routed weights
   (TopK/Sigmoid methods); positive logits keep the oracle valid. Tie-free
@@ -57,6 +57,7 @@ from tests.moe.trtllm_gen_fused_moe_utils import (
     routing_reference_renormalize,
     routing_reference_renormalize_naive,
     routing_reference_sigmoid_renorm,
+    routing_reference_sqrt_softplus_bias,
     routing_reference_topk,
 )
 
@@ -706,44 +707,212 @@ def test_large_batch_smoke(routing_method, num_experts, top_k):
         )
 
 
-def make_sigmoid_bias_inputs(num_tokens, num_experts, top_k, seed):
-    """Float32 logits and bf16 bias whose SigmoidBias selection key
-    ``sigmoid(logits) + bias`` keeps a margin of 1e-5 at the top-k boundary of every
-    row. The kernel's sigmoid and ``torch.sigmoid`` can differ in the last bits, so a
-    closer boundary leaves the selected expert unspecified; such rows are redrawn.
+def sqrt_softplus(logits):
+    return torch.nn.functional.softplus(logits.float()).sqrt()
+
+
+def make_score_bias_inputs(
+    num_tokens,
+    num_experts,
+    top_k,
+    seed,
+    score_fn=torch.sigmoid,
+    logits_dtype=torch.float32,
+    bias_dtype=torch.bfloat16,
+    logits_offset=0.0,
+):
+    """Logits and bias whose selection key ``score_fn(logits) + bias`` keeps a margin
+    of 1e-5 at the top-k boundary of every row. The kernel's score function and the
+    torch one can differ in the last bits, so a closer boundary leaves the selected
+    expert unspecified; such rows are redrawn. The logits are
+    ``2 * randn + logits_offset``.
     """
     gen = torch.Generator().manual_seed(seed)
-    bias = (0.1 * torch.randn(num_experts, generator=gen)).to(torch.bfloat16)
-    logits = 2.0 * torch.randn(num_tokens, num_experts, generator=gen)
+    bias = (0.1 * torch.randn(num_experts, generator=gen)).to(bias_dtype)
+    logits = (
+        2.0 * torch.randn(num_tokens, num_experts, generator=gen) + logits_offset
+    ).to(logits_dtype)
     for _ in range(100):
-        key = torch.sigmoid(logits) + bias.float()
+        key = score_fn(logits.float()) + bias.float()
         ordered = key.sort(dim=1, descending=True).values
         close = ordered[:, top_k - 1] - ordered[:, top_k] < 1e-5
         if not close.any():
             return logits.cuda(), bias.cuda()
-        logits[close] = 2.0 * torch.randn(int(close.sum()), num_experts, generator=gen)
+        logits[close] = (
+            2.0 * torch.randn(int(close.sum()), num_experts, generator=gen)
+            + logits_offset
+        ).to(logits_dtype)
     raise AssertionError("could not draw routing keys with a boundary margin")
+
+
+SQRT_SOFTPLUS_METHODS = [
+    pytest.param(RoutingMethodType.SqrtSoftplusBiasRenorm, id="SqrtSoftplusBiasRenorm"),
+    pytest.param(RoutingMethodType.SqrtSoftplusBias, id="SqrtSoftplusBias"),
+]
+
+
+# The token counts cover every routingCustom path, as in test_logit_bias_sigmoid_routing.
+# (256, 6) and (384, 6) are the DeepSeek-V4-Flash and DeepSeek-V4.1-Flash shapes; (256, 8)
+# is the shape of the SM10x small-batch kernel, which must not serve these methods.
+@pytest.mark.parametrize("num_tokens", [1, 4, 8, 16, 32, 64, 150, 256, 300, 768, 4096])
+@pytest.mark.parametrize(
+    "num_experts,top_k", [(128, 8), (256, 6), (256, 8), (384, 6), (512, 8), (512, 22)]
+)
+@pytest.mark.parametrize("logits_dtype,bias_dtype", LOGIT_BIAS_DTYPES)
+@pytest.mark.parametrize("routing_method", SQRT_SOFTPLUS_METHODS)
+def test_sqrt_softplus_bias_routing(
+    routing_method, num_tokens, num_experts, top_k, logits_dtype, bias_dtype
+):
+    seed = stable_seed(
+        "sqrt_softplus", num_tokens, num_experts, top_k, str(logits_dtype)
+    )
+    logits, bias = make_score_bias_inputs(
+        num_tokens,
+        num_experts,
+        top_k,
+        seed,
+        score_fn=sqrt_softplus,
+        logits_dtype=logits_dtype,
+        bias_dtype=bias_dtype,
+    )
+    run_and_check(
+        routing_method,
+        lambda: routing_reference_sqrt_softplus_bias(
+            logits,
+            bias,
+            top_k,
+            num_experts,
+            8,
+            1.5,
+            renormalize=routing_method == RoutingMethodType.SqrtSoftplusBiasRenorm,
+        ),
+        logits,
+        top_k,
+        8,
+        routing_bias=bias,
+        routed_scaling_factor=1.5,
+    )
+
+
+@pytest.mark.parametrize("num_tokens", [1, 8, 150, 768, 4096])
+@pytest.mark.parametrize("num_experts,top_k", [(256, 6), (384, 6)])
+@pytest.mark.parametrize("logits_offset", [-32.0, 100.0])
+@pytest.mark.parametrize("routing_method", SQRT_SOFTPLUS_METHODS)
+def test_sqrt_softplus_bias_extreme_logits(
+    routing_method, num_tokens, num_experts, top_k, logits_offset
+):
+    """Logits near -32, where log(1 + exp(x)) rounds to 0 in fp32, and near 100,
+    where exp(x) overflows. The check is relative, since WEIGHT_ATOL alone would
+    accept all-zero weights."""
+    seed = stable_seed("sqrt_softplus_extreme", num_tokens, num_experts, logits_offset)
+    logits, bias = make_score_bias_inputs(
+        num_tokens,
+        num_experts,
+        top_k,
+        seed,
+        score_fn=sqrt_softplus,
+        bias_dtype=torch.float32,
+        logits_offset=logits_offset,
+    )
+    permute_info, ref_scores = routing_reference_sqrt_softplus_bias(
+        logits,
+        bias,
+        top_k,
+        num_experts,
+        8,
+        1.5,
+        renormalize=routing_method == RoutingMethodType.SqrtSoftplusBiasRenorm,
+    )
+    result = trtllm_gen_routing(
+        logits,
+        bias,
+        routing_method,
+        top_k,
+        tile_tokens_dim=8,
+        routed_scaling_factor=1.5,
+    )
+    check_selection(result, permute_info, ref_scores, top_k)
+    check_permutation(result, permute_info, num_tokens, top_k)
+    want = ref_scores.float().gather(1, result.topk_ids.long())
+    assert (want > 0).all()
+    torch.testing.assert_close(
+        result.topk_weights.float(), want, atol=0.0, rtol=WEIGHT_RTOL
+    )
+
+
+@pytest.mark.parametrize("num_tokens", [1, 8, 150, 768])
+def test_sqrt_softplus_bias_differs_from_sigmoid(num_tokens):
+    """The selection key is sqrt(softplus(logits)) + bias, not sigmoid(logits) + bias
+    (MiniMax2) or logits + bias (LogitBias), and the bias stays out of the weights."""
+    num_experts, top_k, scale = 128, 2, 1.5
+    logits = torch.full((num_tokens, num_experts), -8.0)
+    bias = torch.zeros(num_experts)
+    a, b, c, d = 5, 17, 40, 99
+    logits[:, a], logits[:, b], logits[:, c], logits[:, d] = 16.0, 9.0, 4.0, 1.0
+    bias[c], bias[d] = 1.5, 1.0
+    logits, bias = logits.cuda(), bias.cuda()
+
+    def selected(method):
+        result = trtllm_gen_routing(
+            logits, bias, method, top_k, routed_scaling_factor=scale
+        )
+        ids, order = torch.sort(result.topk_ids.long(), dim=1)
+        return ids, result.topk_weights.float().gather(1, order)
+
+    # sqrt(softplus) + bias: a=4.0, b=3.0, c=2.004+1.5=3.504, d=1.146+1=2.146 -> {a, c}
+    # sigmoid + bias:        a=1.0, b=1.0, c=0.982+1.5=2.482, d=0.731+1=1.731 -> {c, d}
+    # logits + bias:         a=16,  b=9,   c=5.5,              d=2           -> {a, b}
+    score_a, score_c = sqrt_softplus(torch.tensor([16.0, 4.0])).tolist()
+    for method, denom in (
+        (RoutingMethodType.SqrtSoftplusBiasRenorm, score_a + score_c),
+        (RoutingMethodType.SqrtSoftplusBias, 1.0),
+    ):
+        ids, weights = selected(method)
+        assert (ids == torch.tensor([a, c], device=ids.device)).all(), ids[0].tolist()
+        want = torch.tensor([score_a, score_c], device=ids.device) * scale / denom
+        torch.testing.assert_close(
+            weights, want.expand(num_tokens, -1), atol=0.0, rtol=WEIGHT_RTOL
+        )
+    ids, _ = selected(RoutingMethodType.MiniMax2)
+    assert (ids == torch.tensor([c, d], device=ids.device)).all(), ids[0].tolist()
+    ids, _ = selected(RoutingMethodType.LogitBiasSigmoidRenorm)
+    assert (ids == torch.tensor([a, b], device=ids.device)).all(), ids[0].tolist()
 
 
 def run_bias_policy_case(
     routing_method, num_tokens, num_experts, top_k, tile_tokens_dim, **kwargs
 ):
     """Exact check for the bias policies: SigmoidBias (DeepSeekV3 with one group,
-    MiniMax2) and LogitBias (LogitBiasSigmoidRenorm)."""
+    MiniMax2), LogitBias (LogitBiasSigmoidRenorm) and SqrtSoftplusBias
+    (SqrtSoftplusBiasRenorm)."""
     seed = stable_seed("bias_policy", int(routing_method), num_tokens, num_experts)
     routed_scaling = 1.0 if routing_method == RoutingMethodType.MiniMax2 else 2.5
     if routing_method == RoutingMethodType.LogitBiasSigmoidRenorm:
         logits, bias = make_logit_bias_inputs(
             num_tokens, num_experts, top_k, torch.float32, torch.float32, seed
         )
+    elif routing_method == RoutingMethodType.SqrtSoftplusBiasRenorm:
+        logits, bias = make_score_bias_inputs(
+            num_tokens, num_experts, top_k, seed, score_fn=sqrt_softplus
+        )
     else:
-        logits, bias = make_sigmoid_bias_inputs(num_tokens, num_experts, top_k, seed)
+        logits, bias = make_score_bias_inputs(num_tokens, num_experts, top_k, seed)
     if routing_method == RoutingMethodType.DeepSeekV3:
         kwargs.update(n_group=1, topk_group=1)
 
     def reference():
         if routing_method == RoutingMethodType.LogitBiasSigmoidRenorm:
             return routing_reference_logit_bias_sigmoid(
+                logits,
+                bias,
+                top_k,
+                num_experts,
+                tile_tokens_dim,
+                routed_scaling,
+                renormalize=True,
+            )
+        if routing_method == RoutingMethodType.SqrtSoftplusBiasRenorm:
+            return routing_reference_sqrt_softplus_bias(
                 logits,
                 bias,
                 top_k,
@@ -776,6 +945,7 @@ BIAS_POLICY_METHODS = [
     pytest.param(RoutingMethodType.DeepSeekV3, id="DeepSeekV3-1group"),
     pytest.param(RoutingMethodType.MiniMax2, id="MiniMax2"),
     pytest.param(RoutingMethodType.LogitBiasSigmoidRenorm, id="LogitBiasSigmoidRenorm"),
+    pytest.param(RoutingMethodType.SqrtSoftplusBiasRenorm, id="SqrtSoftplusBiasRenorm"),
 ]
 
 
@@ -875,6 +1045,7 @@ def test_invalid_group_args_rejected():
             RoutingMethodType.LogitBiasSigmoidRenorm, 0, 0, id="LogitBiasSigmoidRenorm"
         ),
         pytest.param(RoutingMethodType.LogitBiasSigmoid, 0, 0, id="LogitBiasSigmoid"),
+        pytest.param(RoutingMethodType.SqrtSoftplusBias, 0, 0, id="SqrtSoftplusBias"),
         pytest.param(RoutingMethodType.Renormalize, 0, 0, id="Renormalize"),
         pytest.param(RoutingMethodType.Llama4, 0, 0, id="Llama4"),
     ],
@@ -910,6 +1081,8 @@ def test_invalid_args_rejected():
     for method in (
         RoutingMethodType.LogitBiasSigmoidRenorm,
         RoutingMethodType.LogitBiasSigmoid,
+        RoutingMethodType.SqrtSoftplusBiasRenorm,
+        RoutingMethodType.SqrtSoftplusBias,
     ):
         with pytest.raises(ValueError, match="requires routing_bias"):
             trtllm_gen_routing(logits, None, method, 4)
@@ -1384,6 +1557,17 @@ def test_routing_tile_padding(
             0,
             896,
         ),
+        (
+            RoutingMethodType.SqrtSoftplusBiasRenorm,
+            1024,
+            22,
+            torch.float32,
+            0,
+            0,
+            1.5,
+            0,
+            1024,
+        ),
     ],
 )
 @pytest.mark.parametrize("num_tokens", [1, 2, 3, 4])
@@ -1415,6 +1599,7 @@ def test_coop_block_bit_exact(
         RoutingMethodType.MiniMax2,
         RoutingMethodType.LogitBiasSigmoidRenorm,
         RoutingMethodType.LogitBiasSigmoid,
+        RoutingMethodType.SqrtSoftplusBiasRenorm,
     )
     bias = (
         torch.randn((num_experts,), generator=gen, dtype=torch.float32).to(dtype).cuda()
