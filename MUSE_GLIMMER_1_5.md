@@ -1,6 +1,6 @@
 # Batch-invariant FP4 and FP8 options for Muse Glimmer 1.5
 
-This branch is FlashInfer v0.7.7 plus two small options on the batch-invariant matrix multiplies. SGLang and Miles use them to run Muse Glimmer 1.5 with online NVFP4 and MXFP8 without their own kernels. There is no PR for this work yet.
+This branch is FlashInfer v0.7.8.post1 plus two small options on the batch-invariant matrix multiplies. SGLang and Miles use them to run Muse Glimmer 1.5 with NVFP4 and MXFP8 without their own kernels. There is no PR for this work yet.
 
 | Function with `batch_invariant=True` | Before | Now |
 | --- | --- | --- |
@@ -39,16 +39,15 @@ assert all(torch.equal(multiply(slice(i, i + 1)), full[i : i + 1]) for i in rang
 
 ## Install
 
-Use the image `lmsysorg/sglang@sha256:04b1f2ec123df7d081be35d6bc333cc01bf75668b47d7fd5029cd20c7b9dd2d1` (Python 3.12.16, Torch 2.15.0+cu134, CUDA 13.4, CuTe DSL 4.8.0).
+Use the image `lmsysorg/sglang-nightly@sha256:2ff0c969ca34577928e75e619ce97f2401ce2e5afe9620e487d8989375a6d785` (Python 3.12.16, Torch 2.15.0+cu134, CUDA 13.4, CuTe DSL 4.8.0).
 
 ```bash
 git clone --filter=blob:none --no-checkout https://github.com/bzhng-development/flashinfer.git
 cd flashinfer
-git checkout --detach 76d873c2f2f6e528a11679c5a1914b0a655d8a86
+git checkout --detach 733c30240b630fc63d6d0beaca2eb9250a14863b
 git submodule update --init --depth 1 3rdparty/cutlass 3rdparty/spdlog 3rdparty/cccl
 # NO_PIP stops the build from calling uv inside uv, which waits on its own lock.
-FLASHINFER_BUILD_NO_PIP=1 FLASHINFER_BUILD_VERSION=0.7.7 \
-  uv pip install --python /opt/sglang/bin/python3 --no-deps --no-build-isolation .
+FLASHINFER_BUILD_NO_PIP=1 uv pip install --python /opt/sglang/bin/python3 --no-deps --no-build-isolation .
 ```
 
 ## Tests
