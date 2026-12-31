@@ -25,7 +25,11 @@ graphs, global scales, LSE and sinks, split-KV, the compile cache) are in the
 ## Feature map
 
 Block-sparse FMHA and QToken-KV-block sparse attention are front ends over the
-paged decode kernel: they prepare routes or metadata and then launch it.
+paged decode kernel: they prepare routes or metadata and then launch it. For
+eligible BF16-Q / NVFP4-KV QToken routes (`D = 256`, `kv_block_size = 4`),
+[`decode/launch.py`](variants/decode/launch.py) dispatches directly to the
+dedicated CuTe-DSL primitives kernel package in
+[`variants/q_token_kv_block_sparse_metadata/prims/`](variants/q_token_kv_block_sparse_metadata/prims/README.md).
 
 ```mermaid
 flowchart LR
@@ -45,6 +49,7 @@ flowchart LR
   subgraph KER["Kernels"]
     CK["Context kernel"]
     DK["Decode kernel"]
+    QP["QToken NVFP4 prims"]
     RD["Split-KV reducers"]
     MK["MLA 1CTA / 2CTA kernels"]
   end
@@ -57,6 +62,7 @@ flowchart LR
   D --> DK
   BS --> RP --> DK
   QT --> QM --> DK
+  QT --> QM --> QP
   DK --> RD
   M --> MK
 ```
@@ -75,7 +81,7 @@ Import every name below from `flashinfer.attention.prims_ts`.
 | Per-query-token top-k K/V blocks over a paged cache | `QTokenKvBlockSparsePagedTSWrapper`, `q_token_kv_block_sparse_attention_with_paged_kv_cache`, `get_q_token_kv_block_sparse_workspace_size`, `suggest_q_token_kv_block_sparse_group_size`, `validate_q_token_kv_block_sparse_group_size`, `make_q_token_kv_block_sparse_qo_indptr` | [QToken-KV-block sparse](variants/q_token_kv_block_sparse_metadata/README.md) |
 | Block-sparse FMHA over contiguous or paged K/V (BSR or bitmask) | `BlockSparseTSWrapper`, `block_sparse_attention`, `BlockSparsePagedTSWrapper`, `block_sparse_attention_with_paged_kv_cache` | [Block sparse](variants/block_sparse/README.md) |
 | Dense MLA decode | `BatchMLADecodePagedTSWrapper`, `batch_mla_decode_with_paged_kv_cache`, `get_prims_ts_batch_mla_decode_workspace_size`, `MLAAttentionTuning` | [MLA decode](variants/mla_decode/README.md) |
-| Sparse (top-k index) MLA decode | `BatchSparseMLADecodePagedTSWrapper`, `batch_sparse_mla_decode_with_paged_kv_cache`, `get_prims_ts_sparse_mla_decode_workspace_size` | [MLA decode](variants/mla_decode/README.md) |
+| Sparse (top-k index) MLA decode | `BatchSparseMLADecodePagedTSWrapper`, `batch_sparse_mla_decode_with_paged_kv_cache`, `get_prims_ts_sparse_mla_decode_workspace_size`, `precompile_prims_ts_sparse_mla_decode` | [MLA decode](variants/mla_decode/README.md) |
 
 Wrappers (`*TSWrapper`) split work into `plan()` and `run()` and suit
 repeated calls and CUDA graphs. The one-shot functions plan and run in one
@@ -152,8 +158,8 @@ and CUDA-graph obligations.
 | Path | Contents |
 | --- | --- |
 | [`variants/`](variants) | One package per feature (`context`, `decode`, `mla_decode`, `block_sparse`, `q_token_kv_block_sparse_metadata`, `sage`, `vc_attention`) with its public API in `__init__.py`; context, decode, MLA decode and block sparse keep their CuTe DSL kernels in `kernel/`. Each package is also importable under its public path, `flashinfer.attention.prims_ts.<feature>` |
-| [`common/`](common) | Host-only helpers: argument validation, global scales, paged K/V views, workspace sections, split-KV mode ordering |
-| [`device/`](device) | Shared CuTe DSL helpers: LSE merge, masks, packing, pipelines, schedule steps, softmax row max, task and stage support, TMA descriptors |
+| [`common/`](common) | Host-only helpers: argument validation, global scales, paged K/V views, quantized-output formats, workspace sections, split-KV mode ordering |
+| [`device/`](device) | Shared CuTe DSL helpers: LSE merge, masks, packing, pipelines, quantized-output stores, schedule steps, softmax row max, task and stage support, TMA descriptors |
 | [`compile_cache.py`](compile_cache.py) | Persistent compile cache for all families |
 
 Where new code goes, the dependency and naming rules, and the checks that

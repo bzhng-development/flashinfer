@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Focused MegaMoE BI proof, end-to-end and physical EP qualification.
 
-Run from a provisioned SM100/SM103/SM107 environment. Unsupported numerical
-classes are explicitly deselected; missing dependencies, skips, empty runs and
-missing Lean are failures. Ordinary pytest suites retain their optional gates.
+Run from a provisioned SM100/SM103/SM107 environment. Numerical classes that
+the architecture or CUDA toolkit does not support are explicitly deselected;
+missing dependencies, skips, empty runs and missing Lean are failures. Ordinary
+pytest suites retain their optional gates.
 """
 
 from __future__ import annotations
@@ -111,6 +112,13 @@ def supported_case(nodeid, params, arch):
         )
     ):
         return True
+    if str(params.get("kind", "")).startswith("w8a16"):
+        # The W8A16 tests skip under this same check; deselect instead so the
+        # no-skip gate still qualifies the remaining A16 classes on CUDA 12.
+        from flashinfer.moe_ep.core.validation import common
+
+        if not common.is_bf16_mxfp8_cutedsl_supported():
+            return False
     source, _, case = nodeid.partition("::")
     # The shared A16 provider exposes this ABI on Rubin. Block-scaled Rubin
     # providers do not; admit only the two cases qualified on native SM107.
@@ -226,7 +234,7 @@ def worker(args):
         f"--junitxml={output / f'rank-{rank}.xml'}",
     ]
     if args.suite != "host":
-        arguments += ["-m", "gpu_2" if args.suite == "multi" else "not gpu_2"]
+        arguments += ["--gpu-resources-mode", args.suite]
     rc = int(pytest.main(arguments, plugins=[gate]))
     (output / f"rank-{rank}.json").write_text(
         json.dumps(

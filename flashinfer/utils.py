@@ -998,6 +998,20 @@ def device_support_pdl(device: torch.device) -> bool:
     return major >= 9
 
 
+def resolve_enable_pdl(enable_pdl: Optional[bool], device: torch.device) -> bool:
+    """Resolve an ``enable_pdl`` argument for ``device``.
+
+    ``None`` enables programmatic dependent launch (PDL) where the device
+    supports it; ``True`` and ``False`` are returned unchanged; any other value
+    raises ``TypeError``.
+    """
+    if enable_pdl is None:
+        return device_support_pdl(device)
+    if not isinstance(enable_pdl, bool):
+        raise TypeError("enable_pdl must be a bool or None")
+    return enable_pdl
+
+
 def ceil_div(x: int, y: int) -> int:
     """
     Perform ceiling division of two integers.
@@ -1089,6 +1103,25 @@ def _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
             f"{counter_buffer_bytes} bytes, need {required_counter_bytes} bytes"
         )
     return counter_buffer
+
+
+def _check_trtllm_gen_fmha_io(
+    device: torch.device,
+    compact: Sequence[Tuple[str, Optional[torch.Tensor]]],
+    scales: Sequence[Tuple[str, Union[float, torch.Tensor]]],
+) -> None:
+    """Validate caller tensors that the trtllm-gen FMHA launcher passes as bare pointers.
+
+    The kernels read or write each ``compact`` tensor as a dense row-major block from
+    its data pointer, whatever its strides, and read each tensor in ``scales`` through
+    a device pointer.
+    """
+    for name, tensor in compact:
+        if isinstance(tensor, torch.Tensor) and not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+    for name, scale in scales:
+        if isinstance(scale, torch.Tensor) and scale.device != device:
+            raise ValueError(f"{name} must be on the same device as query")
 
 
 class FP4Tensor:

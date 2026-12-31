@@ -105,6 +105,7 @@ from .utils import (
     _check_head_dim,
     _check_kv_layout,
     _check_pos_encoding_mode,
+    _check_trtllm_gen_fmha_io,
     _check_workspace_buffer_alignment,
     _get_cache_alibi_slopes_buf,
     _get_cache_buf,
@@ -3695,7 +3696,7 @@ def _hopper_paged_auto_cudnn(
     seq_lens_q=None,
     causal=True,
 ):
-    """H100 D256 admission after the native planner has selected FA3."""
+    """H100 / H200 D256 admission after the native planner has selected FA3."""
     if not (
         layout in ("HND", "NHD")
         # The extra storage layouts were qualified only for causal attention.
@@ -3710,7 +3711,8 @@ def _hopper_paged_auto_cudnn(
         and hq // hk in (1, 2, 4, 8, 16)
         and page_size in (16, 32, 64, 128)
         and 65 <= max_q <= 16384
-        and max_q <= max_kv <= 32768
+        # Keys beyond 32768 and the H200 were qualified only for causal attention.
+        and max_q <= max_kv <= (131072 if causal else 32768)
         and qo_indptr_host.device.type == "cpu"
         and kv_lens is not None
         and kv_lens.device.type == "cpu"
@@ -3739,11 +3741,14 @@ def _hopper_paged_auto_cudnn(
     if paired_work < 1 << 24:
         return False
     # The short-query FA2 domain is deliberately retained. Do not transfer
-    # H100 measurements to H20, PCIe H100, or other Hopper devices.
+    # H100 / H200 measurements to H20, PCIe H100, H200 NVL, or other Hopper devices.
     return (
         get_compute_capability(device) == (9, 0)
         and get_device_sm_count(device) == 132
-        and get_device_name(device) == "NVIDIA H100 80GB HBM3"
+        and (
+            get_device_name(device) == "NVIDIA H100 80GB HBM3"
+            or (causal and get_device_name(device) == "NVIDIA H200")
+        )
         and _cudnn_supports_paged_auto()
     )
 
@@ -4819,7 +4824,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
         token_pos_in_items_ptr : Optional[torch.Tensor]
             A uint16 1D tensor indicating the token position of each item within its item.
         token_pos_in_items_len : int
-            Zero-padding length for ``token_pos_in_items_ptr``. Defaults to ``0``.
+            Padded length per prompt in ``token_pos_in_items_ptr``. Defaults to ``0``.
         max_item_len_ptr : Optional[torch.Tensor]
             A uint16 vector containing the max token length of all items for each prompt.
         seq_lens : Optional[torch.Tensor]
@@ -5314,7 +5319,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
             we will concat them as 1D with zero paddings to make sure each has the same length, the padding length is defined by
             `token_pos_in_items_len` - length of the raw `token_pos_in_items_ptr` for each prompt.
         token_pos_in_items_len : int
-            zero padding length for `token_pos_in_items_ptr` to better handle the bsz > 1 case. Still using the above 3,2,4 example.
+            Padded length per prompt in `token_pos_in_items_ptr`. Still using the above 3,2,4 example.
             If we set `token_pos_in_items_len` to be 20, it will be  `[0, 1, 2, 3, 0, 1, 2, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0]`
             with 7 padded zeros. (note there're 8 zeros in the end where the first one is the delimiter token 0 in the end of the prompt)
         max_item_len_ptr : Optional[torch.Tensor]
@@ -7706,6 +7711,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
     ...     v = v_at_layer[i]
     ...     # compute batch prefill attention, reuse auxiliary data structures
     ...     o_custom = prefill_wrapper.run(q, k, v)
+    ...     outputs_custom_mask.append(o_custom)
     ...     assert torch.allclose(o_custom, outputs[i], rtol=1e-3, atol=1e-3)
     ...
     >>> outputs_custom_mask[0].shape
@@ -8213,7 +8219,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         kv_data_type : Optional[Union[str, torch.dtype]]
             The data type of the key/value tensor. If None, will be set to :attr:`q_data_type`.
         o_data_type : Optional[Union[str, torch.dtype]]
-            The data type of the output tensor. If None, will be set to :attr:`q_data_type`.
+            The data type of the output tensor. Defaults to :attr:`q_data_type` unless specified below.
             For FP8 inputs, this should typically be set to torch.float16 or torch.bfloat16.
             ``cute-dsl-rubin`` defaults to torch.bfloat16 and requires torch.bfloat16
             when this argument is provided explicitly.
@@ -8228,7 +8234,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             we will concat them as 1D with zero paddings to make sure each has the same length, the padding length is defined by
             `token_pos_in_items_len` - length of the raw `token_pos_in_items_ptr` for each prompt.
         token_pos_in_items_len : int
-            zero padding length for `token_pos_in_items_ptr` to better handle the bsz > 1 case. Still using the above 3,2,4 example.
+            Padded length per prompt in `token_pos_in_items_ptr`. Still using the above 3,2,4 example.
             If we set `token_pos_in_items_len` to be 20, it will be  `[0, 1, 2, 3, 0, 1, 2, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0]`
             with 7 padded zeros. (note there're 8 zeros in the end where the first one is the delimiter token 0 in the end of the prompt)
         max_item_len_ptr : Optional[torch.Tensor]
@@ -10588,6 +10594,9 @@ def trtllm_ragged_attention_deepseek(
         contains non-``None`` tensors.
     backend : str
         Attention backend to use. "trtllm-gen" (default) or "cute-dsl".
+        (The agent-generated specialized kernel is exposed through the
+        generic :func:`ragged_attention_deepseek` front, not through this
+        vendor-named entry.)
     q_seq_lens_cpu : Optional[torch.Tensor]
         Optional trusted CPU mirror of the per-row query lengths. When provided
         together with ``kv_seq_lens_cpu``, the Python wrapper can detect empty
@@ -11138,6 +11147,159 @@ def trtllm_ragged_attention_deepseek(
         return out
 
 
+# Backends of the generalized ragged DeepSeek-attention front. Every name
+# is a real implementation ("trtllm" = the trtllm-gen cubin path behind
+# trtllm_ragged_attention_deepseek, "cute-dsl" = its CuTe-DSL path,
+# "specialized" = the agent-generated SM103 CUDA kernel, linked directly);
+# "auto" only SELECTS among the named backends and carries no behavior of
+# its own.
+RAGGED_DEEPSEEK_BACKENDS = ("auto", "specialized", "trtllm", "cute-dsl")
+
+# Defaults of trtllm_ragged_attention_deepseek's optional parameters, for the
+# front's keyword fast path (kept in sync with the entry's signature; the
+# positional slow path binds the real signature).
+_RAGGED_DEEPSEEK_DEFAULTS = dict(
+    attention_sinks=None,
+    skip_softmax_threshold_scale_factor=None,
+    out=None,
+    lse=None,
+    sage_attn_sfs=(None, None, None, None),
+    num_elts_per_sage_attn_blk=(0, 0, 0, 0),
+    q_seq_lens_cpu=None,
+    kv_seq_lens_cpu=None,
+    use_fp16_softmax=None,
+    uses_spcompress=None,
+)
+
+
+@functools.cache
+def _ragged_deepseek_param_info():
+    """Stock-signature metadata for the generic front: (all parameter
+    names, required parameter names, positional index of ``backend``)."""
+    import inspect
+
+    params = inspect.signature(trtllm_ragged_attention_deepseek).parameters
+    names = frozenset(params)
+    required = frozenset(
+        n for n, p in params.items() if p.default is inspect.Parameter.empty
+    )
+    return names, required, list(params).index("backend")
+
+
+def ragged_attention_deepseek(*args, backend: str = "auto", **kwargs):
+    """Generalized ragged (varlen, non-paged) DeepSeek MLA prefill attention.
+
+    Vendor-neutral front for the ragged DeepSeek-attention contract.
+    Parameters are those of :func:`trtllm_ragged_attention_deepseek`
+    (unchanged, including ``return_lse=True`` returning the base-2
+    log-sum-exp with the bmm1 scale folded in), except ``backend``, which
+    names a real implementation from ``RAGGED_DEEPSEEK_BACKENDS``:
+
+    - ``"specialized"``: the agent-generated SM103 CUDA kernel, called
+      directly at this front (not through the trtllm-named entry). Raises
+      a ``ValueError`` listing ``fallback_reasons`` for calls outside its
+      strict allowlist — an explicitly selected backend is never silently
+      swapped.
+    - ``"trtllm"`` / ``"cute-dsl"``: the corresponding paths of the
+      trtllm-named entry.
+    - ``"auto"`` (default): selection only, no behavior of its own —
+      routes to ``"specialized"`` when its allowlist serves the call,
+      otherwise to ``"trtllm"``.
+
+    ``"specialized"`` needs every tensor operand (query, key, value, out,
+    lse, workspace_buffer, seq_lens and both cumulative-length tensors) on
+    the query tensor's CUDA device and raises a ``ValueError`` naming the
+    operands that are not. ``"auto"`` never sends such a call to the
+    specialized kernel; it stays on ``"trtllm"``, unchanged.
+    """
+    if backend not in RAGGED_DEEPSEEK_BACKENDS:
+        raise ValueError(
+            f"backend must be one of {RAGGED_DEEPSEEK_BACKENDS}, got {backend!r}"
+        )
+    param_names, required, backend_pos = _ragged_deepseek_param_info()
+    if len(args) > backend_pos:
+        # The stock signature's positional backend slot would be silently
+        # overridden by this front's own (keyword-only) ``backend`` and then
+        # passed twice on the fallback call.
+        raise TypeError(
+            "ragged_attention_deepseek() takes backend by keyword only; "
+            "do not pass it (or later parameters) positionally"
+        )
+    if backend in ("auto", "specialized"):
+        from .mla_ragged_prefill_dsr1_cuda import (
+            maybe_dispatch_specialized as _mds,
+        )
+
+        if args:
+            # positional usage: full signature bind (slow path)
+            import inspect as _inspect
+
+            bound = _inspect.signature(trtllm_ragged_attention_deepseek).bind(
+                *args, **kwargs
+            )
+            bound.apply_defaults()
+            a = dict(bound.arguments)
+        else:
+            # keyword usage (the serving call form): defaults + kwargs,
+            # no inspect machinery on the hot path.  Reject calls the stock
+            # entry would reject, so dispatch never changes error behavior.
+            unknown = kwargs.keys() - param_names
+            if unknown:
+                raise TypeError(
+                    "ragged_attention_deepseek() got unexpected keyword "
+                    f"argument(s): {sorted(unknown)}"
+                )
+            missing = required - kwargs.keys()
+            if missing:
+                raise TypeError(
+                    "ragged_attention_deepseek() missing required "
+                    f"argument(s): {sorted(missing)}"
+                )
+            a = dict(_RAGGED_DEEPSEEK_DEFAULTS)
+            a.update(kwargs)
+        served = _mds(
+            backend=backend,
+            query=a["query"],
+            key=a["key"],
+            value=a["value"],
+            workspace_buffer=a["workspace_buffer"],
+            seq_lens=a["seq_lens"],
+            max_q_len=a["max_q_len"],
+            max_kv_len=a["max_kv_len"],
+            cum_seq_lens_q=a["cum_seq_lens_q"],
+            cum_seq_lens_kv=a["cum_seq_lens_kv"],
+            batch_size=a["batch_size"],
+            out=a["out"],
+            extras=dict(
+                is_causal=a["is_causal"],
+                return_lse=a["return_lse"],
+                enable_pdl=a["enable_pdl"],
+                lse=a["lse"],
+                window_left=a["window_left"],
+                attention_sinks=a["attention_sinks"],
+                skip_softmax_threshold_scale_factor=a[
+                    "skip_softmax_threshold_scale_factor"
+                ],
+                sage_attn_sfs=a["sage_attn_sfs"],
+                num_elts_per_sage_attn_blk=a["num_elts_per_sage_attn_blk"],
+                use_fp16_softmax=a["use_fp16_softmax"],
+                uses_spcompress=a["uses_spcompress"],
+                q_seq_lens_cpu=a["q_seq_lens_cpu"],
+                kv_seq_lens_cpu=a["kv_seq_lens_cpu"],
+                skip_all_rows_active_check=a.get("skip_all_rows_active_check", True),
+                bmm1_scale=a["bmm1_scale"],
+                bmm2_scale=a["bmm2_scale"],
+                o_sf_scale=a["o_sf_scale"],
+            ),
+        )
+        if served is not None:
+            return served
+        # backend == "auto": the specialized allowlist cannot serve; route
+        # to the named "trtllm" backend (explicit "specialized" raised).
+    kwargs["backend"] = "cute-dsl" if backend == "cute-dsl" else "trtllm-gen"
+    return trtllm_ragged_attention_deepseek(*args, **kwargs)
+
+
 def _validate_trtllm_variable_window_bounds(
     starts: torch.Tensor,
     ends: torch.Tensor,
@@ -11238,26 +11400,26 @@ def trtllm_batch_context_with_kv_cache(
     workspace_buffer : torch.Tensor
         Workspace used for trtllm-gen softmax stats/scratch.
     block_tables : torch.Tensor
-        Page table of kv cache.
+        Page table of kv cache. Must be contiguous for the ``trtllm-gen`` backend.
         When ``uses_shared_paged_kv_idx`` is True (default): shape ``[batch_size, max_num_pages_per_seq]``.
         When ``uses_shared_paged_kv_idx`` is False: shape ``[batch_size, 2, max_num_pages_per_seq]``
         where dim 1 distinguishes K (0) and V (1) page indices.
     seq_lens : torch.Tensor
-        A uint32 1D tensor indicating the kv sequence length of each prompt. shape: ``[batch_size]``
+        A uint32 1D tensor indicating the kv sequence length of each prompt. shape: ``[batch_size]``. Must be contiguous for the ``trtllm-gen`` backend.
     max_q_len : int
         max sequence length for query
     max_kv_len : int
         max sequence length for kv_cache
     bmm1_scale : Union[float, torch.Tensor]
         Fused scale for bmm1 input.
-        When using the trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32.
+        When using the trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32 on the device of ``query``.
     bmm2_scale : Union[float, torch.Tensor]
         fused scale for bmm2 input.
-        when using trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32.
+        when using trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32 on the device of ``query``.
     batch_size : int
         batch size
     cum_seq_lens_q : torch.Tensor
-        cumulative sequence length for query. shape: ``[batch_size + 1]``
+        cumulative sequence length for query. shape: ``[batch_size + 1]``. Must be contiguous for the ``trtllm-gen`` backend.
     cum_seq_lens_kv : torch.Tensor
         cumulative sequence length for kv_cache. shape: ``[batch_size + 1]``
     window_left : int = -1
@@ -11282,6 +11444,7 @@ def trtllm_batch_context_with_kv_cache(
         define the complete attention mask and the ``causal`` flag is ignored.
     out : Optional[Union[torch.Tensor, FP4Tensor]] = None
         output tensor, if not provided, will be allocated with ``out_dtype``, if ``out_dtype`` is not provided, will use the type of ``query``.
+        With the ``trtllm-gen`` backend it must be contiguous; the output allocated when it is not provided is contiguous whatever the strides of ``query``.
     out_dtype : Optional[Union[torch.dtype, str]] = None
         output dtype, if not provided, will use the type of ``out``. For nvfp4, use string ``nvfp4``.
     o_sf_scale : Optional[float] = None
@@ -11298,7 +11461,7 @@ def trtllm_batch_context_with_kv_cache(
         tensors to convert them to HND layout. This incurs extra memory allocation and
         data copy overhead. Use ``HND`` for better performance.
     sinks : Optional[List[torch.Tensor]] = None
-        additional value per head in the denominator of the softmax.
+        additional value per head in the denominator of the softmax. Must be contiguous for the ``trtllm-gen`` backend.
     kv_cache_sf : Optional[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]] = None
         Per-block scale factors for NVFP4 KV cache. Accepts the same formats as
         ``kv_cache``:
@@ -11563,7 +11726,12 @@ def trtllm_batch_context_with_kv_cache(
         o_sf_start_index = 0
         if out_dtype is None:
             out_dtype = out.dtype if out is not None else query.dtype
-        out = out if out is not None else torch.empty_like(query, dtype=out_dtype)
+        if out is None:
+            if backend == "cake":
+                out = torch.empty_like(query, dtype=out_dtype)
+            else:
+                # The kernel writes a packed output even for a permuted query.
+                out = torch.empty(query.shape, dtype=out_dtype, device=query.device)
         if out_dtype not in (query.dtype, torch.float16, torch.bfloat16):
             raise ValueError(f"Unsupported out_dtype: {out_dtype}")
         check_shape_dtype_device(out, query.shape, out_dtype, query.device, "out")
@@ -11580,6 +11748,20 @@ def trtllm_batch_context_with_kv_cache(
     if isinstance(bmm2_scale, torch.Tensor):
         assert bmm2_scale.dtype == torch.float32
     _check_block_tables_shape(block_tables, uses_shared_paged_kv_idx)
+    if backend != "cake":
+        _check_trtllm_gen_fmha_io(
+            query.device,
+            (
+                ("out", out),
+                ("out_scale_factor", out_scale_factor),
+                ("workspace_buffer", workspace_buffer),
+                ("block_tables", block_tables),
+                ("seq_lens", seq_lens),
+                ("cum_seq_lens_q", cum_seq_lens_q),
+                ("sinks", sinks),
+            ),
+            (("bmm1_scale", bmm1_scale), ("bmm2_scale", bmm2_scale)),
+        )
     workspace_size = workspace_buffer.numel() * workspace_buffer.element_size()
 
     num_qo_heads = query.size(1)
@@ -12996,4 +13178,90 @@ def minimax_h3_varlen_nvfp4_attention(
         out=out,
         cu_seqlens_host=cu_seqlens_host,
         backend="cake",
+    )
+
+
+@flashinfer_api
+def deco_fp8_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    causal: bool = False,
+    kv_layout: Literal["NHD", "HND"] = "NHD",
+    softmax_scale: Optional[float] = None,
+    rank: Optional[int] = None,
+    v_smooth: Literal["head", "block"] = "head",
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_kv: Optional[torch.Tensor] = None,
+    max_seqlen_q: Optional[int] = None,
+    max_seqlen_kv: Optional[int] = None,
+    workspace_buffer: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    backend: Literal["auto", "cake"] = "auto",
+) -> torch.Tensor:
+    """Single-pass block-scaled FP8 DeCo-Attention forward pass.
+
+    Applies online Hadamard rotation, E4M3 quantization, and configurable
+    rank-``r`` principal residual compensation to BF16 ``q``, ``k``, ``v`` and
+    returns BF16 attention output.  Supports ``head_dim`` in ``{64, 128}``,
+    MHA/GQA, cross-attention (``S_q != S_kv``), bottom-right causal masking,
+    dense ``NHD``/``HND`` layouts, and ragged varlen (``cu_seqlens_q`` /
+    ``cu_seqlens_kv``) across SM90, SM100, SM103, and SM107.
+
+    Parameters
+    ----------
+    q, k, v : torch.Tensor
+        Contiguous BF16 CUDA tensors in ``NHD`` ``[B, S, H, D]``, ``HND``
+        ``[B, H, S, D]``, or varlen ``[total, H, D]``.
+    causal : bool
+        Apply bottom-right causal masking.
+    kv_layout : str
+        ``"NHD"`` (default) or ``"HND"`` for 4-D dense inputs.
+    softmax_scale : Optional[float]
+        Attention logit scale; defaults to ``1 / sqrt(head_dim)``.
+    rank : Optional[int]
+        DeCo compensation rank: ``0``, ``16``, or ``32`` on SM90/SM100/SM103
+        (default ``16``); ``0`` or ``32`` on SM107 (default ``32``).
+    v_smooth : str
+        Value smoothing granularity: ``"head"`` (all targets) or ``"block"``
+        (SM90 with ``rank in (16, 32)``).
+    cu_seqlens_q, cu_seqlens_kv : Optional[torch.Tensor]
+        Int32 ``[B + 1]`` cumulative sequence lengths for ragged varlen inputs.
+    max_seqlen_q, max_seqlen_kv : Optional[int]
+        Maximum sequence lengths across the batch for varlen inputs.
+    workspace_buffer : Optional[torch.Tensor]
+        Optional caller-owned 128-byte aligned uint8 CUDA workspace sized with
+        :func:`flashinfer.deco_fp8_attention_workspace_bytes`.
+    out : Optional[torch.Tensor]
+        Optional caller-owned BF16 output tensor matching ``q``.
+    backend : str
+        ``"auto"`` or ``"cake"``.
+
+    Returns
+    -------
+    torch.Tensor
+        BF16 attention output with the same shape and layout as ``q``.
+    """
+    if backend not in ("auto", "cake"):
+        raise ValueError(
+            f"deco_fp8_attention supports backend in ('auto', 'cake'), got {backend!r}"
+        )
+    from . import cake_deco_fp8_attention
+
+    return cake_deco_fp8_attention.deco_fp8_attention_launch(
+        q,
+        k,
+        v,
+        causal=causal,
+        kv_layout=kv_layout,
+        softmax_scale=softmax_scale,
+        rank=rank,
+        v_smooth=v_smooth,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_kv=cu_seqlens_kv,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_kv=max_seqlen_kv,
+        workspace_buffer=workspace_buffer,
+        out=out,
     )

@@ -913,6 +913,54 @@ class TunableRunner(ABC):
         """
         return ()
 
+    def get_tactic_identity(self, inputs: list[torch.Tensor], tactic: Any) -> Any:
+        """Return a cross-rank algorithm identity, excluding local execution state."""
+        return tactic
+
+    def can_resolve_tactic(self, inputs, tactic) -> bool:
+        """Whether this runner can remap a cached tactic to a local descriptor.
+
+        The default preserves the legacy identity implementation, whose
+        persisted tactics are already local execution tactics.
+        """
+        return False
+
+    def get_tactic_selection_identity(self, inputs, selection, selection_kind):
+        """Return identities using the shape declared by the selection producer.
+
+        A tactic is opaque: in particular, a tuple or list can itself be a
+        composite/grouped tactic, so its value cannot determine its container role.
+        """
+        if selection_kind == "winner":
+            runner_id, runner_name, tactic = selection
+            return runner_id, runner_name, self.get_tactic_identity(inputs, tactic)
+        if selection_kind == "candidates":
+            tactics, retry = selection
+            return [self.get_tactic_identity(inputs, t) for t in tactics], retry
+        if selection_kind == "ranking":
+            runner_name, k, tactics = selection
+            return (
+                runner_name,
+                k,
+                [self.get_tactic_identity(inputs, t) for t in tactics],
+            )
+        if selection_kind == "tactic":
+            return self.get_tactic_identity(inputs, selection)
+        raise ValueError(f"Unknown autotuner selection kind: {selection_kind!r}")
+
+    def resolve_tactic(self, inputs, tactic):
+        """Resolve an agreed algorithm identity to a local execution tactic."""
+        return tactic
+
+    def resolve_tactic_for_profile(self, inputs, tactic, profile):
+        """Resolve a cached tactic using the profile that produced its key.
+
+        Most runners can use the caller's inputs directly.  Runners whose
+        descriptor pool depends on a bucketed shape override this hook so a
+        lookup for a nearby profile does not resolve against the runtime shape.
+        """
+        return self.resolve_tactic(inputs, tactic)
+
     def get_tactic_cache_key(
         self, inputs: list[torch.Tensor]
     ) -> tuple[Any, ...] | None:
@@ -1450,7 +1498,16 @@ class _StickyCudaError(RuntimeError):
     """The CUDA context is unusable after a failed tactic; stop tuning."""
 
 
-def _tuning_group_agreement(phase, selection, status=0, error=None):
+def _tactic_identity(
+    runner: TunableRunner, inputs, selection: Any, selection_kind
+) -> Any:
+    """Canonicalize a declared selection shape for group agreement, not execution."""
+    return runner.get_tactic_selection_identity(inputs, selection, selection_kind)
+
+
+def _tuning_group_agreement(
+    phase, selection, status=0, error=None, identity_runner=None, selection_kind=None
+):
     """Exchange a fixed-size phase/selection fingerprint and failure status.
 
     All startup gates use this envelope so a nested operation meeting its
@@ -1475,6 +1532,14 @@ def _tuning_group_agreement(phase, selection, status=0, error=None):
         return hashlib.sha256(encoded).digest()
 
     phase_digest = digest(phase)
+    if identity_runner is not None:
+        try:
+            runner, inputs = identity_runner
+            selection = _tactic_identity(runner, inputs, selection, selection_kind)
+        except Exception as exc:
+            status = 2
+            error = f"Cannot identify algorithm for distributed tuning: {exc}"
+            selection = None
     try:
         selection_digest = digest(selection)
     except Exception as exc:
@@ -1503,10 +1568,14 @@ def _tuning_group_agreement(phase, selection, status=0, error=None):
     return group_status, torch.equal(agreement[65:97], -agreement[97:129])
 
 
-def _check_tuning_group_phase(phase, selection=(), error=None):
+def _check_tuning_group_phase(
+    phase, selection=(), error=None, identity_runner=None, selection_kind=None
+):
     if _tune_process_group is None:
         return
-    _, agreed = _tuning_group_agreement(phase, selection, 2 if error else 0, error)
+    _, agreed = _tuning_group_agreement(
+        phase, selection, 2 if error else 0, error, identity_runner, selection_kind
+    )
     if not agreed:
         raise _TuningGroupError(
             f"Autotune group plan mismatch at {phase!r}: local selection={repr(selection)[:512]}"
@@ -1514,13 +1583,24 @@ def _check_tuning_group_phase(phase, selection=(), error=None):
 
 
 def _sync_oom_across_tune_group(
-    local_oom: bool, *, phase="preparation", selection=(), error=None
+    local_oom: bool,
+    *,
+    phase="preparation",
+    selection=(),
+    error=None,
+    identity_runner=None,
+    selection_kind=None,
 ) -> bool:
     """Coordinate preparation errors and its plan before profiling starts."""
     if _tune_process_group is None:
         return local_oom
     status, agreed = _tuning_group_agreement(
-        phase, selection, 2 if error else int(local_oom), error
+        phase,
+        selection,
+        2 if error else int(local_oom),
+        error,
+        identity_runner,
+        selection_kind,
     )
     if status:
         return True
@@ -1532,7 +1612,12 @@ def _sync_oom_across_tune_group(
 
 
 def _all_ranks_hit_cache(
-    local_hit: bool, selection: Any = None, *, phase="cache"
+    local_hit: bool,
+    selection: Any = None,
+    *,
+    phase="cache",
+    identity_runner=None,
+    selection_kind=None,
 ) -> bool:
     """Require the same usable selection on every rank."""
     if _tune_process_group is None:
@@ -1541,6 +1626,9 @@ def _all_ranks_hit_cache(
         try:
             # Invalid persisted selections remain cache misses, not fatal plans.
             json.dumps(_tactic_to_json(selection), allow_nan=False)
+            if identity_runner is not None:
+                runner, inputs = identity_runner
+                selection = _tactic_identity(runner, inputs, selection, selection_kind)
         except Exception:
             local_hit = False
     status, agreed = _tuning_group_agreement(
@@ -1644,7 +1732,7 @@ def _canonical_signature(value: Any) -> Any:
 @dataclass(frozen=True)
 class _ProfilingCandidates:
     runtime_keys: (
-        frozenset[tuple[str, int, tuple[Any, ...], tuple[Any, ...] | None]] | None
+        frozenset[tuple[str, int, tuple[Any, ...], tuple[Any, ...] | None, bool]] | None
     )
     file_keys: tuple[str, ...] | None
 
@@ -1660,27 +1748,39 @@ class _ProfilingCandidates:
         runners: list[TunableRunner],
         inputs: list[torch.Tensor],
         tactic_keys: list[tuple[Any, ...] | None] | None = None,
+        *,
+        race_default: bool = False,
     ) -> "_ProfilingCandidates | None":
         """Build coverage keys; ``tactic_keys`` reuses signatures read earlier."""
         if tactic_keys is None:
             tactic_keys = cls.tactic_keys(runners, inputs)
         if len(runners) == 1 and tactic_keys[0] is None:
             return None
-        runtime_keys = frozenset(
+        runner_keys = [
             (type(r).__name__, hash(r), r.get_cache_key_extras(inputs), tactic_key)
             for r, tactic_key in zip(runners, tactic_keys, strict=True)
-        )
+        ]
+        runtime_keys = {(*key, False) for key in runner_keys}
+        if race_default:
+            # Only the first runner's fallback races in a v2 comparison, so
+            # callers sharing a cache key must keep runner order stable.
+            runtime_keys.add((*runner_keys[0], True))
         file_keys = {
             str(
                 (name, extras)
-                if tactic_key is None
-                else (name, extras, _canonical_signature(tactic_key))
+                if tactic_key is None and not is_default
+                else (
+                    name,
+                    extras,
+                    None if tactic_key is None else _canonical_signature(tactic_key),
+                    is_default,
+                )
             )
-            for name, _, extras, tactic_key in runtime_keys
+            for name, _, extras, tactic_key, is_default in runtime_keys
         }
         # Persisted keys omit runtime hashes, so collisions make coverage ambiguous.
         return cls(
-            runtime_keys,
+            frozenset(runtime_keys),
             tuple(sorted(file_keys)) if len(file_keys) == len(runtime_keys) else None,
         )
 
@@ -2140,6 +2240,9 @@ class AutoTuner:
         # Reject legacy entries within one managed/policy identity without
         # deleting the user's global v1 configs. Keep these across v2 reload.
         self._excluded_file_keys: dict[tuple, set[str]] = {}
+        # Group-rejected entries stay skipped across managed-cache reloads while
+        # serving, until a later tune publishes or agrees on that bucket.
+        self._rejected_file_keys: dict[tuple | None, set[str]] = {}
         # AMBIENT managed store attached by autotune_v2 (ManagedAutotuneCache).
         # Design doc: docs/design_docs/autotuner_v2.md §2.1 -- process-lifetime
         # attach is forced by both consumers serving OUTSIDE any context; a
@@ -2826,13 +2929,13 @@ class AutoTuner:
                         ):
                             rejections.append("policy_mismatch")
                         continue
-                    tactic, stored_profile = winners[cache_key]
-                    if blocked(type(r).__name__, tactic):
+                    stored_tactic, stored_profile = winners[cache_key]
+                    if blocked(type(r).__name__, stored_tactic):
                         continue
                     if not self._tactic_still_valid(
                         r,
                         inputs,
-                        tactic,
+                        stored_tactic,
                         custom_op,
                         "memory",
                         validation_profile=validation_profile,
@@ -2845,6 +2948,16 @@ class AutoTuner:
                         # Fall through: another runner, a disk source, or
                         # (in tuning mode) a re-profile may still serve.
                         continue
+                    tactic = stored_tactic
+                    if r.can_resolve_tactic(inputs, stored_tactic):
+                        try:
+                            tactic = r.resolve_tactic_for_profile(
+                                inputs, stored_tactic, validation_profile
+                            )
+                        except Exception:
+                            continue
+                        if blocked(type(r).__name__, tactic):
+                            continue
                     if profiling_candidates is not None:
                         covered = self._profiling_cache_candidates.get(
                             (winner_identity, cache_key)
@@ -2950,6 +3063,17 @@ class AutoTuner:
                                 f"[Autotuner]: Config cache hit for {custom_op} "
                                 f"(runner={runner_name}, source=config file)"
                             )
+                        if runners[r_id].can_resolve_tactic(inputs, tactic):
+                            try:
+                                tactic = runners[r_id].resolve_tactic_for_profile(
+                                    inputs, tactic, validation_profile
+                                )
+                            except Exception:
+                                continue
+                            if blocked(runner_name, tactic):
+                                continue
+                            # Keep the persisted descriptor as the legacy
+                            # source; only this lookup uses its local form.
                         if report is not None:
                             report._record(
                                 custom_op,
@@ -2983,7 +3107,13 @@ class AutoTuner:
             managed_store = self._active_managed_store
             if managed_store is not None:
                 store_id = (str(managed_store.root), managed_store.env_hash)
+                rejected_file_keys = self._rejected_file_keys.get(winner_identity)
                 for r_id, cache_key, stored_key in persisted_keys():
+                    if rejected_file_keys and (
+                        stored_key.file_key in rejected_file_keys
+                        or cache_key.file_key in rejected_file_keys
+                    ):
+                        continue
                     # Warm path: memoise on the cheap hashable key_fields
                     # tuple, not the str() file_key, so steady-state serving
                     # rebuilds no string.  file_key is materialised only on a
@@ -3046,6 +3176,15 @@ class AutoTuner:
                             f"[Autotuner]: Config cache hit for {custom_op} "
                             f"(runner={runner_name}, source=managed cache)"
                         )
+                    if runners[r_id].can_resolve_tactic(inputs, tactic):
+                        try:
+                            tactic = runners[r_id].resolve_tactic_for_profile(
+                                inputs, tactic, validation_profile
+                            )
+                        except Exception:
+                            continue
+                    if blocked(runner_name, tactic):
+                        continue
                     # Promote winner and provenance together within this store's
                     # partition; replay may promote entries of unknown policy.
                     winners[cache_key] = (tactic, None)
@@ -3486,6 +3625,15 @@ class AutoTuner:
                 "All Given runners must be subclass of TunableRunner"
             )
 
+            # Default-candidate coverage (autotune_v2 contexts): the default
+            # path (runners[0], tactic=-1) always races as a candidate, so a
+            # tuned-and-persisted selection cannot lose to not tuning AT THE
+            # PROBE inputs.  It is not a full regression guard: if the
+            # synthetic probe misrepresents serving (routing distribution /
+            # EP-sharded M, the #3622/#3537 class), the comparison itself is
+            # off — representative probe construction is op-level work.
+            # Scoped to v2 so plain autotune() selection is byte-identical.
+            race_default = self._in_v2_context
             plan_error = None
             profiles = []
             profiling_candidates = None
@@ -3496,7 +3644,7 @@ class AutoTuner:
                 profiles = self._generate_optimization_profiles(tuning_config, inputs)
                 tactic_keys = _ProfilingCandidates.tactic_keys(runners, inputs)
                 profiling_candidates = _ProfilingCandidates.from_runners(
-                    runners, inputs, tactic_keys
+                    runners, inputs, tactic_keys, race_default=race_default
                 )
             except (_TuningGroupError, _StickyCudaError):
                 raise
@@ -3516,16 +3664,6 @@ class AutoTuner:
             runner_parameters = [
                 inspect.signature(r.forward).parameters for r in runners
             ]
-
-            # Default-candidate coverage (autotune_v2 contexts): the default
-            # path (runners[0], tactic=-1) always races as a candidate, so a
-            # tuned-and-persisted selection cannot lose to not tuning AT THE
-            # PROBE inputs.  It is not a full regression guard: if the
-            # synthetic probe misrepresents serving (routing distribution /
-            # EP-sharded M, the #3622/#3537 class), the comparison itself is
-            # off — representative probe construction is op-level work.
-            # Scoped to v2 so plain autotune() selection is byte-identical.
-            race_default = self._in_v2_context
 
             incomplete_winner: tuple[int, Any] | None = None
             pbar = None
@@ -3561,12 +3699,23 @@ class AutoTuner:
                         profiling_candidates=profiling_candidates,
                         validation_profile=p,
                     )
+                    # search_cache already resolved the tactic against the
+                    # winner's profile and checked the local form against the
+                    # blocklist. Resolving again with the runtime shape can
+                    # select a different descriptor pool and lose the hit.
                     selection = (
                         (runner_id, type(runners[runner_id]).__name__, tactic)
                         if is_cache_hit
                         else None
                     )
-                    if not _all_ranks_hit_cache(is_cache_hit, selection):
+                    if not _all_ranks_hit_cache(
+                        is_cache_hit,
+                        selection,
+                        identity_runner=(runners[runner_id], inputs)
+                        if is_cache_hit
+                        else None,
+                        selection_kind="winner",
+                    ):
                         if _tune_process_group is not None:
                             self._discard_profile_cache(
                                 custom_op,
@@ -3709,6 +3858,8 @@ class AutoTuner:
                                 phase=("candidates", custom_op, _step, r_id),
                                 selection=(valid_tactics, retry_tactics),
                                 error=runner_error,
+                                identity_runner=(r, tensors),
+                                selection_kind="candidates",
                             ):
                                 tensors = None
                                 prepared_input_batches = None
@@ -3860,7 +4011,7 @@ class AutoTuner:
                             # Publish and look up coverage using the prepared runners'
                             # hashes, but the pool signatures read before enumeration.
                             profiling_candidates = _ProfilingCandidates.from_runners(
-                                runners, inputs, tactic_keys
+                                runners, inputs, tactic_keys, race_default=race_default
                             )
                             cache_key = self._get_cache_key(
                                 custom_op,
@@ -3905,6 +4056,14 @@ class AutoTuner:
                                 ),
                                 profiling_candidates=profiling_candidates,
                             )
+                            if _tune_process_group is None:
+                                self._clear_rejected_profile(
+                                    custom_op,
+                                    runners,
+                                    p.get_opt_shapes(),
+                                    tuning_config,
+                                    inputs,
+                                )
                             self.stats.tuned_op_successful_configs[custom_op] = (
                                 self.stats.tuned_op_successful_configs.get(custom_op, 0)
                                 + 1
@@ -3922,6 +4081,14 @@ class AutoTuner:
 
                 if pbar is not None:
                     pbar.update(1)
+
+            if _tune_process_group is not None and tactic is not None:
+                _check_tuning_group_phase(
+                    ("measured_selection", custom_op),
+                    tactic,
+                    identity_runner=(runners[runner_id], inputs),
+                    selection_kind="tactic",
+                )
 
             if pbar is not None:
                 pbar.close()
@@ -3953,10 +4120,60 @@ class AutoTuner:
                 # Rank-local inputs can reject a winner after profile agreement.
                 selection = (runner_id, type(runners[runner_id]).__name__, tactic)
                 if not _all_ranks_hit_cache(
-                    has_selection, selection, phase=("final_selection", custom_op)
+                    has_selection,
+                    selection,
+                    phase=("final_selection", custom_op),
+                    identity_runner=(runners[runner_id], inputs),
+                    selection_kind="winner",
                 ):
+                    # Serving does not consult the tuning group.
+                    self._discard_profile_cache(
+                        custom_op,
+                        runners,
+                        input_shapes,
+                        tuning_config,
+                        inputs,
+                        record_group_rejection=True,
+                    )
                     return runners[0], -1
+                self._clear_rejected_profile(
+                    custom_op, runners, input_shapes, tuning_config, inputs
+                )
             return runners[runner_id], tactic
+
+    def _clear_rejected_profile(
+        self,
+        custom_op,
+        runners,
+        input_shapes,
+        tuning_config,
+        inputs,
+    ) -> None:
+        rejected = self._rejected_file_keys.get(self._winner_cache_identity())
+        if not rejected:
+            return
+        for runner in runners:
+            rejected.discard(
+                self._get_cache_key(
+                    custom_op,
+                    runner,
+                    input_shapes,
+                    tuning_config,
+                    runner.get_cache_key_extras(inputs) if inputs is not None else (),
+                ).file_key
+            )
+
+    def _keep_listed_record(self, custom_op: str):
+        """Managed-record predicate for this process's tactics blocklist.
+
+        None when no blocklist is loaded, so retirement removes every record.
+        """
+        if not self._blocklist.is_loaded:
+            return None
+        blocklist = self._blocklist
+        return lambda record: blocklist.is_blocked(
+            custom_op, record.runner, record.tactic
+        )
 
     def _discard_profile_cache(
         self,
@@ -3968,16 +4185,25 @@ class AutoTuner:
         *,
         profile_inputs=None,
         republish_key: str | None = None,
+        record_group_rejection: bool = False,
     ) -> None:
         """Retire old winners and shortlists within the active identity.
 
         Distributed rejection runs before profiling so failure cannot revive
         divergent winners. Single-process retuning commits only on success.
+        A managed record whose tactic this process's tactics blocklist lists
+        stays on disk: no lookup here serves it, and the store is shared with
+        processes that may run without the blocklist. The store decides on
+        the record on disk, not on this process's lookup memos, since another
+        process may have published since. A successful retune overwrites it
+        through publish.
         """
         winners = self._winner_cache()
         ranked = self._ranked_cache()
         identity = self._winner_cache_identity()
         store = self._active_managed_store
+        keep = self._keep_listed_record(custom_op) if store is not None else None
+        rejected_file_keys: set[str] = set()
         for runner in runners:
             # Older runners may include exact dimensions in their extras.
             # Retire both the lookup key and the synthesized bucket's key.
@@ -4007,6 +4233,11 @@ class AutoTuner:
                     self._excluded_file_keys.setdefault(identity, set()).add(
                         key.file_key
                     )
+                if record_group_rejection:
+                    self._rejected_file_keys.setdefault(identity, set()).add(
+                        key.file_key
+                    )
+                    rejected_file_keys.add(key.file_key)
                 if store is not None:
                     self._managed_decoded.pop(
                         (str(store.root), store.env_hash, key.key_fields), None
@@ -4014,7 +4245,15 @@ class AutoTuner:
                     # Keep a successful same-key replacement visible to other
                     # readers until publish atomically overwrites the file.
                     if key.file_key != republish_key:
-                        store.discard(key.file_key)
+                        store.discard(key.file_key, keep=keep)
+        if rejected_file_keys:
+            # Retire other runner_hash instances of the same file_key in this identity.
+            for table in (winners, ranked):
+                for alias_key in [k for k in table if k.file_key in rejected_file_keys]:
+                    table.pop(alias_key, None)
+                    self._profiling_cache_policies.pop((identity, alias_key), None)
+                    self._profiling_cache_selections.pop((identity, alias_key), None)
+                    self._profiling_cache_candidates.pop((identity, alias_key), None)
         if identity is None:
             self._dirty = True
             self._dirty_seq += 1
@@ -4126,6 +4365,9 @@ class AutoTuner:
         identity = self._winner_cache_identity()
         self._winner_cache()[key] = (tactic, profile)
         self._profiling_cache_policies[(identity, key)] = policy
+        rejected = self._rejected_file_keys.get(identity)
+        if rejected is not None:
+            rejected.discard(key.file_key)
         candidate_keys = None
         if profiling_candidates is not None:
             self._profiling_cache_candidates[(identity, key)] = profiling_candidates
@@ -4276,6 +4518,8 @@ class AutoTuner:
             if _all_ranks_hit_cache(
                 cached is not None and cached[0] == shortlist_identity,
                 (type(runner).__name__, k, cached[1][:k]) if cached else None,
+                identity_runner=(runner, inputs) if cached else None,
+                selection_kind="ranking",
             ):
                 assert cached is not None
                 return list(cached[1][:k])
@@ -4356,8 +4600,10 @@ class AutoTuner:
             if _sync_oom_across_tune_group(
                 runner_preparation_oom,
                 phase=("ranking_candidates", custom_op),
-                selection=valid_tactics,
+                selection=(valid_tactics, False),
                 error=runner_error,
+                identity_runner=(runner, tensors),
+                selection_kind="candidates",
             ):
                 tensors = None
                 raise MemoryError("OOM during tactic-ranking candidate preparation")
@@ -4428,15 +4674,33 @@ class AutoTuner:
                     profile_inputs=tensors,
                     republish_key=cache_key.file_key,
                 )
+            # Publish coverage using the prepared runner's hash, the
+            # tactic-pool signature read before enumeration (matching
+            # choose_one), and whether default tactic -1 participated so
+            # v1->v1 warm reuse stays intact while autotune_v2() consumers
+            # still compare -1 when it was not ranked.
+            profiling_candidates = _ProfilingCandidates.from_runners(
+                runners,
+                inputs,
+                [tactic_key],
+                race_default=-1 in valid_tactics,
+            )
             self._cache_profile_result(
                 cache_key,
                 profile,
                 tuning_config,
                 ranked[0],
                 self._selection_record([t for t, _ in scored], 0),
+                profiling_candidates=profiling_candidates,
             )
             ranked_cache[cache_key] = (shortlist_identity, tuple(ranked))
 
+            _check_tuning_group_phase(
+                ("ranking_selection", custom_op),
+                (type(runner).__name__, k, ranked[:k]),
+                identity_runner=(runner, inputs) if _tune_process_group else None,
+                selection_kind="ranking",
+            )
             return ranked[:k]
 
     def _stop_on_lost_cuda_context(
@@ -4870,7 +5134,13 @@ class AutoTuner:
             # Re-raise even if the collective itself failed, so the original
             # profiling error is never masked by a secondary reduce error.
             if profile_exc is not None:
-                raise profile_exc
+                try:
+                    raise profile_exc
+                finally:
+                    # Break the frame -> exception -> traceback cycle, so the
+                    # failed tactic's graph and its pool reference are freed
+                    # when the caller handles the error, not at the next GC.
+                    del profile_exc
 
         shapes = self._get_input_sizes(inputs)
         logger.debug(
@@ -5840,6 +6110,7 @@ class AutoTuner:
             self._invalidated_file_keys.clear()
             self._blocklisted_file_keys.clear()
             self._excluded_file_keys.clear()
+            self._rejected_file_keys.clear()
             self._namespaced_records.clear()
             self._dirty_namespaces.clear()
             self._observed_cache_generations.clear()
