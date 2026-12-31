@@ -1,17 +1,23 @@
-# Batch-invariant FP4 and FP8 options for Muse Glimmer 1.5
+# FlashInfer: per-token NVFP4 `alpha` and FP32 MXFP8 output for batch-invariant GEMMs
 
-This branch is FlashInfer v0.7.8.post1 plus two small options on the batch-invariant matrix multiplies. SGLang and Miles use them to run Muse Glimmer 1.5 with NVFP4 and MXFP8 without their own kernels. There is no PR for this work yet.
+FlashInfer v0.7.8.post1 plus two options on the `batch_invariant=True` GEMMs. SGLang and Miles use them to run Muse Glimmer 1.5 in NVFP4 and MXFP8 with zero KL and without kernels of their own. There is no PR for this work yet.
 
-| Function with `batch_invariant=True` | Before | Now |
+## API changes
+
+| Function | v0.7.8.post1 | This branch |
 | --- | --- | --- |
-| `mm_fp4` | One `alpha` for the whole batch | Also one FP32 `alpha` per row of `a`, so each token keeps its own NVFP4 scale |
-| `mm_mxfp8` | BF16 or FP16 output | Also FP32 output, so a bias can be added before the only rounding |
+| `mm_fp4(..., batch_invariant=True)` | Scalar `alpha` | Scalar `alpha`, or a contiguous FP32 tensor of shape `(M,)` with one value per row of `a` |
+| `mm_mxfp8(..., batch_invariant=True)` | `out_dtype` BF16 or FP16 | Also FP32 |
 
-A per-row `alpha` is applied after the same sum over K. Each row has the bits it would have alone with its own scalar `alpha`. A scalar `alpha` gives the same results as before.
+- **Per-token `alpha`:** NVFP4 activations with one global scale per token need one descale factor per row. Sharing a scalar across the batch would let one request change the rounding of another. The kernel computes `y[m, n] = round(alpha[m] * sum_k(a[m, k] * b[k, n]))`: one FP32 fold over K, one multiply, one rounding. Row `m` has the same bits as a call with only that row and its scalar `alpha`.
+- **FP32 output:** returns the FP32 sum before rounding, so a caller can add a bias and round to BF16 once.
+- **Existing calls:** a scalar `alpha` and BF16 or FP16 output give the same bits as before.
 
-The full Glimmer recipe, speed and accuracy are in the [SGLang branch](https://github.com/bzhng-development/sglang/blob/glimmer/zero-kl-work/MUSE_GLIMMER_1_5.md). The trainer is in the [Miles branch](https://github.com/bzhng-development/miles/blob/glimmer/zero-kl-work/MUSE_GLIMMER_1_5.md).
+Recipes, KL, speed and accuracy are in the [SGLang branch](https://github.com/bzhng-development/sglang/blob/glimmer/zero-kl-work/MUSE_GLIMMER_1_5.md). The trainer is in the [Miles branch](https://github.com/bzhng-development/miles/blob/glimmer/zero-kl-work/MUSE_GLIMMER_1_5.md).
 
 ## Example
+
+Each row of a batch matches the same row computed alone:
 
 ```python
 import torch
@@ -37,9 +43,14 @@ full = multiply(slice(None))
 assert all(torch.equal(multiply(slice(i, i + 1)), full[i : i + 1]) for i in range(8))
 ```
 
-## Install
+## Environment
 
-Use the image `lmsysorg/sglang-nightly@sha256:2ff0c969ca34577928e75e619ce97f2401ce2e5afe9620e487d8989375a6d785` (Python 3.12.16, Torch 2.15.0+cu134, CUDA 13.4, CuTe DSL 4.8.0).
+| Component | Version |
+| --- | --- |
+| Docker image | `lmsysorg/sglang-nightly:nightly-dev-20261231-53c6433b` |
+| Image digest | `sha256:2ff0c969ca34577928e75e619ce97f2401ce2e5afe9620e487d8989375a6d785` |
+| FlashInfer | `733c30240b630fc63d6d0beaca2eb9250a14863b`, based on v0.7.8.post1 |
+| Runtime | Python 3.12.16, Torch 2.15.0+cu134, CUDA 13.4, CuTe DSL 4.8.0 |
 
 ```bash
 git clone --filter=blob:none --no-checkout https://github.com/bzhng-development/flashinfer.git
@@ -50,21 +61,25 @@ git submodule update --init --depth 1 3rdparty/cutlass 3rdparty/spdlog 3rdparty/
 FLASHINFER_BUILD_NO_PIP=1 uv pip install --python /opt/sglang/bin/python3 --no-deps --no-build-isolation .
 ```
 
+The image's precompiled kernels are for 0.7.8. FlashInfer ignores them after this install and compiles kernels on first use. Section 2 of the SGLang recipe installs the matching 0.7.8.post1 kernels.
+
 ## Tests
 
 These need a Blackwell GPU. The files are independent and can run on separate GPUs.
 
 ```bash
 python3 -m pytest -q tests/gemm/test_batch_invariant_mm_fp4.py
-python3 -m pytest -q tests/gemm/test_batch_invariant_mm_mxfp8.py tests/gemm/test_batch_invariant_mxfp8_mxfp4.py
+python3 -m pytest -q tests/gemm/test_batch_invariant_mm_mxfp8.py
+python3 -m pytest -q tests/gemm/test_batch_invariant_mm_mxfp8_mxfp4.py
 python3 -m pytest -q tests/gemm/test_batch_invariant_mm_bf16.py
 ```
 
-The new per-token test passes in all 12 cases on B300. A full run of the four files is queued.
+The new per-token test passes in all 12 cases on B300. Full runs of the four files are queued.
 
-The new test `test_per_token_alpha_scales_each_row_like_its_scalar` covers five shapes in NVFP4 and MXFP4, every kernel placement, reversed rows and single rows.
+`test_per_token_alpha_scales_each_row_like_its_scalar` is new. It covers five shapes in NVFP4 and MXFP4, every kernel placement, reversed rows and single rows.
 
 ## Limits
 
-- Checked on B300 (SM103) only.
-- Per-row `alpha` covers `mm_fp4` only.
+- Tested on B300 (SM103) only.
+- Per-token `alpha` is available in `mm_fp4` only.
+- `mm_fp4` output stays BF16 or FP16.
