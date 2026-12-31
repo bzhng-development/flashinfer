@@ -74,7 +74,7 @@ python3 -m pytest -q tests/gemm/test_batch_invariant_mm_mxfp8_mxfp4.py
 python3 -m pytest -q tests/gemm/test_batch_invariant_mm_bf16.py
 ```
 
-The new per-token test passes in all 12 cases on B300. Full runs of the four files are queued.
+The four files pass on B300 with FlashInfer 0.7.8.post1: 81 (NVFP4), 41 (MXFP8), 54 (MXFP8 mixed, 7 skipped) and 69 (BF16) tests.
 
 `test_per_token_alpha_scales_each_row_like_its_scalar` is new. It covers five shapes in NVFP4 and MXFP4, every kernel placement, reversed rows and single rows.
 
