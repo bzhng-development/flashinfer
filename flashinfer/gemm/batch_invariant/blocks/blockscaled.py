@@ -63,7 +63,7 @@ from ....batch_invariant.fp_interface.cute import CuteF32
 from ....cute_dsl.utils import mbarrier_wait_acquire_cluster
 from ..generator import BREUSE_FMTS, Knobs, MainloopBlock
 from ..spec import SF_ATOM_KBLOCKS, SF_ATOM_ROWS, SF_VEC, EpilogueChain, sf_bytes  # noqa: F401  (sf_bytes re-exported)
-from .epilogue import apply_chain_pre_cvt, epilogue_loop
+from .epilogue import apply_chain_pre_cvt, apply_chain_row_scaled, epilogue_loop
 from .operands import (
     ACC_DTYPE,
     BAR_EPILOGUE,
@@ -1118,6 +1118,8 @@ def blockscaled_cluster_epilogue_loop(
     rank: Int32,
     mailbox: cute.Tensor,
     reduce_mbar: cute.Pointer,
+    mAlpha: Optional[cute.Tensor] = None,
+    tCcC_base: Optional[cute.Tensor] = None,
 ):
     """The epilogue of the in-cluster split (``cluster_k = C``): the dense epilogue with the ``chunk`` fold of the class
     ``kchunk[C]`` in front of the chain. Per epilogue subtile ``s`` the owner CTA is rank ``s % C``; every other CTA sends
@@ -1181,6 +1183,11 @@ def blockscaled_cluster_epilogue_loop(
         st.subtile_elems,
     )
     slot_elems = st.subtile_elems  # one peer's fragment of one subtile
+    tTR_cC_all = None
+    if cutlass.const_expr(mAlpha is not None):
+        tTR_cC_all = thr_t2r.partition_D(
+            cute.flat_divide(transform_partitioned_tensor_layout(tCcC_base), epi_tile)
+        )
     work_tile = tile_sched.initial_work_tile_info()
     while work_tile.is_valid_tile:
         coord = work_tile.tile_idx
@@ -1194,6 +1201,11 @@ def blockscaled_cluster_epilogue_loop(
         )  # this CTA's chunk partial is complete in TMEM
         tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
         bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
+        tTR_cC = None
+        if cutlass.const_expr(mAlpha is not None):
+            tTR_cC = cute.group_modes(
+                tTR_cC_all[(None, None, None, None, None, *mnl)], 3, 5
+            )
         for s in cutlass.range_constexpr(st.num_subtiles):
             owner = s % C
             cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, s)], tTR_rAcc)
@@ -1239,7 +1251,13 @@ def blockscaled_cluster_epilogue_loop(
                                 ],
                             )
                     tTR_rAcc[i] = acc
-                apply_chain_pre_cvt(chain, tTR_rAcc, alpha)
+                if cutlass.const_expr(mAlpha is not None):
+                    # the unswapped body: the output row is the kernel's m
+                    apply_chain_row_scaled(
+                        chain, mAlpha, tTR_cC[(None, None, None, s)], tTR_rAcc, 0
+                    )
+                else:
+                    apply_chain_pre_cvt(chain, tTR_rAcc, alpha)
                 acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()
                 tRS_rC.store(acc_vec.to(st.c_dtype))
                 # the owner stores every C-th subtile (s = rank, rank + C, ...): the staging buffer follows its own store
@@ -1270,9 +1288,10 @@ class BlockScaledGemm:
     split class's ``(rows, Kc, C)`` views, C has ``L = 1``, and the CTA folds the C chunk partials in order through a TMEM
     running sum (``blocks/epilogue.py``) before the chain. The chain is the specification's object for the output format:
     unscaled here (``mm_mxfp8`` takes no per-tensor scale); :class:`ScaledBlockScaledGemm` sets ``scaled`` and takes the
-    4-bit classes' ``alpha``."""
+    4-bit classes' ``alpha``, :class:`RowScaledBlockScaledGemm` also ``row_scaled`` (one ``alpha`` per output row)."""
 
     scaled = False
+    row_scaled = False
 
     def __init__(
         self,
@@ -1541,7 +1560,7 @@ class BlockScaledGemm:
             # the preceding grid's writes (the operands, the scalar alpha) are complete and visible
             cute.arch.griddepcontrol_wait()
         alpha = None
-        if cutlass.const_expr(self.scaled):
+        if cutlass.const_expr(self.scaled and not self.row_scaled):
             alpha = alpha_t[
                 0
             ]  # the scaled chain's alpha: the caller's scalar, read once per CTA after the dependency wait
@@ -1606,6 +1625,15 @@ class BlockScaledGemm:
         tCgSFA = thr_mma.partition_A(gSFA_mkl)
         tCgSFB = thr_mma_sfb.partition_B(gSFB_nkl)
         tCgC = thr_mma.partition_C(gC_mnl)
+        tCcC = None
+        if cutlass.const_expr(self.row_scaled):
+            # the output coordinates, tiled and partitioned like C: the epilogue reads each element's row through them
+            cC_mnl = cute.local_tile(
+                cute.make_identity_tensor(mC_mnl.shape),
+                cute.slice_(st.mma_tiler, (None, None, 0)),
+                (None, None, None),
+            )
+            tCcC = thr_mma.partition_C(cC_mnl)
         a_cta_layout = cute.make_layout(
             cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape
         )
@@ -1771,6 +1799,8 @@ class BlockScaledGemm:
                     rank,
                     mailbox,
                     reduce_mbar,
+                    mAlpha=alpha_t if self.row_scaled else None,
+                    tCcC_base=tCcC,
                 )
             else:
                 epilogue_loop(
@@ -1788,7 +1818,10 @@ class BlockScaledGemm:
                     acc_pipeline,
                     alpha,
                     chunks=chunk_count,
+                    tCcC_base=tCcC,
                     cc=cc,
+                    mAlpha=alpha_t if self.row_scaled else None,
+                    row_mode=1 if self.knobs.swap_ab else 0,
                 )
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)
@@ -1821,3 +1854,9 @@ class ScaledBlockScaledGemm(BlockScaledGemm):
         self._launch(
             a, b, sfa, sfb, c, max_active_clusters, swizzle, raster_m, stream, alpha
         )
+
+
+class RowScaledBlockScaledGemm(ScaledBlockScaledGemm):
+    """:class:`ScaledBlockScaledGemm` with one ``alpha`` per output row (``mm_fp4``'s per-token scale, an (M,) fp32 tensor)."""
+
+    row_scaled = True

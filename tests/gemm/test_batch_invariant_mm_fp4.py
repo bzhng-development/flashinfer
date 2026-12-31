@@ -7,7 +7,7 @@ NVFP4 (one e4m3 block scale per 16 elements): the classes ``gemm.nvfp4.kfold`` /
 instruction: 64 e2m1 elements per step) and, on SM107, ``gemm.nvfp4.kfold128`` for the weight shapes the chunk rule leaves
 unsplit (the SM107 instruction: 128 per step). MXFP4 (one UE8M0 scale per 32): ``gemm.mxfp4.kfold`` / ``kchunk[C]`` and on
 SM107 ``gemm.mxfp4.kfold128`` / ``kchunk128[C]``. All are the dense K fold with a block-scaled step, the scales applied
-inside the instruction, and the chain ``cvt.rn(mul.rn(fold, alpha))`` with the caller's scalar alpha. There is no exact CPU
+inside the instruction, and the chain ``cvt.rn(mul.rn(fold, alpha))`` with the caller's scalar or per-row alpha. There is no exact CPU
 oracle for the step, so the classes are checked by bit agreement across their configurations -- the dense records, the
 swapped decode records, the in-cluster split, the in-CTA chunk fold, the workspace split and (SM107) the B-reuse record,
 the hardware hypothesis of ``lean/BIKernels/GEMMConfig.lean`` -- by the launch-model properties R1-R2 on adversarial
@@ -577,6 +577,51 @@ def test_alpha_chain_is_one_mul_rn_then_one_cvt_rn(M, N, K, nv):
 
 @needs_device
 @both_formats
+@pytest.mark.parametrize(
+    "M,N,K",
+    [
+        (300, 4096, 4096),
+        (37, 128, 8192),
+        (1, 2048, 4096),
+        (2, 4096, 4096),
+        (40, 4096, 4096),
+    ],
+)
+def test_per_token_alpha_scales_each_row_like_its_scalar(M, N, K, nv):
+    """One alpha per row of A: every placement (dense, swapped, in-cluster, in-CTA and workspace split) multiplies a row's
+    fold by its own alpha, so the output is the exposed fp32 fold times the column of scales, converted once. A row on its
+    own with its scalar alpha, and the rows in another order, give the same bits."""
+    a, sfa, ra = adv_fp4(M, K, 17, nv, span=1 if nv else 2)
+    b, sfb, _ = weight(N, K, 18, nv, span=1 if nv else 2)
+    alpha = torch.linspace(0.3, 1.7, M, device="cuda")
+    f32 = direct(a, b, sfa, sfb, None, nv, out_dtype=torch.float32)
+    for od in (torch.bfloat16, torch.float16):
+        chain = (f32 * alpha[:, None]).to(od)
+        assert torch.equal(
+            bits(bi_mm(a, b, sfa, sfb, alpha, nv, out_dtype=od)), bits(chain)
+        ), od
+    chain = bits((f32 * alpha[:, None]).to(torch.bfloat16))
+    last = bi_mm(a[-1:].clone(), b, swizzle_sf(ra[-1:]), sfb, alpha[-1:].clone(), nv)
+    assert torch.equal(bits(last), chain[-1:])
+    flip = torch.arange(M - 1, -1, -1)
+    got = bi_mm(
+        a[flip.cuda()].contiguous(), b, swizzle_sf(ra[flip]), sfb, alpha.flip(0), nv
+    )
+    assert torch.equal(bits(got), chain.flip(0))
+    fmt = fp4_format_for(torch.device("cuda"), nv, N, K)
+    C = chunks_for(N, K, fmt)
+    space = enumerate_space(M, N, K, chunks=C, b_major="k", in_fmt=fmt)
+    kinds = {}
+    for k in space:
+        kind = (k.swap_ab, k.cluster_k, k.cta_chunks, k.use_2cta_instrs, k.tile_n)
+        kinds.setdefault(kind, k)
+    for k in kinds.values():
+        got = direct(a, b, sfa, sfb, alpha, nv, config=k, chunks=C)
+        assert torch.equal(bits(got), chain), k.describe()
+
+
+@needs_device
+@both_formats
 @pytest.mark.parametrize("K", [96, 4128])
 def test_partial_last_step_reads_finite_scale_padding(K, nv):
     """K a multiple of 32 but not of the class's step: the last step is partial, its values TMA zero fill and its scales
@@ -1042,7 +1087,7 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="2-D operands"):
         direct(a.unsqueeze(0), b, sfa, sfb, alpha, nv)
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="one scalar alpha"):
-        direct(a, b, sfa, sfb, torch.full((16,), 0.5, device="cuda"), nv)
+        direct(a, b, sfa, sfb, torch.full((15,), 0.5, device="cuda"), nv)
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="float32 tensor alpha"):
         direct(a, b, sfa, sfb, alpha.half(), nv)
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="float32 tensor alpha"):

@@ -117,6 +117,34 @@ def apply_chain_biased(
 
 
 @cute.jit
+def apply_chain_row_scaled(
+    chain,
+    mAlpha: cute.Tensor,
+    coords: cute.Tensor,
+    frag: cute.Tensor,
+    row_mode: cutlass.Constexpr,
+):
+    """The scaled chain's ops before the conversion with one ``alpha`` per output row (``mm_fp4``'s per-token scale): each
+    element takes the ``alpha`` of its own row through the same ``apply_pre`` as the scalar chain. ``row_mode`` is the
+    output row's mode in the kernel's (m, n) coordinates: 0, or 1 under the swapped decode record, whose N counts the
+    tokens. Rows past the last ``alpha`` belong to a partial tile, which the store clips: they are left alone. A fragment
+    that holds one row (decided at trace time from its coordinate layout) reads its ``alpha`` once."""
+    V = cute.size(frag)
+    rows = [coords.layout(e)[row_mode] for e in range(V)]
+    if cutlass.const_expr(all(r == rows[0] for r in rows)):
+        m = coords[0][row_mode]
+        if m < mAlpha.shape[0]:
+            alpha = mAlpha[m]
+            for e in cutlass.range_constexpr(V):
+                frag[e] = chain.apply_pre(CuteF32, frag[e], alpha)
+    else:
+        for e in cutlass.range_constexpr(V):
+            m = coords[e][row_mode]
+            if m < mAlpha.shape[0]:
+                frag[e] = chain.apply_pre(CuteF32, frag[e], mAlpha[m])
+
+
+@cute.jit
 def chunk_fold_pass(
     c: cutlass.Int32,
     last: cutlass.Constexpr,
@@ -176,6 +204,8 @@ def epilogue_loop(
     mBias: Optional[cute.Tensor] = None,
     tCcC_base: Optional[cute.Tensor] = None,
     cc: cutlass.Constexpr = False,
+    mAlpha: Optional[cute.Tensor] = None,
+    row_mode: cutlass.Constexpr = 0,
 ):
     """``chain`` is the specification's epilogue chain (``spec.EpilogueChain``) and ``alpha`` its runtime scalar (None for
     the unscaled chain). ``cc`` (static) with ``chunks`` its runtime count: the in-CTA chunk fold (module docstring) -- the mainloop commits one accumulator
@@ -183,7 +213,8 @@ def epilogue_loop(
     last one receives the fold and is stored through the ordinary subtile loop below (the chain once, after the fold).
     ``mBias`` (the (N,) bias) with ``tCcC_base`` (the output coordinates partitioned like C): the biased chain, the
     bias of each element's column through the same ``apply_pre`` before the conversion -- after the whole fold, chunked
-    or not, so the bias enters exactly once."""
+    or not, so the bias enters exactly once. ``mAlpha`` (one scale per output row) with ``tCcC_base`` and ``row_mode``
+    (:func:`apply_chain_row_scaled`): the scaled chain with the element's own row's scale in place of ``alpha``."""
     # ((ATOM_M, MMA_M), (ATOM_N, MMA_N), ...)
     tCgC = transform_partitioned_tensor_layout(tCgC_base)
     tCtAcc = transform_partitioned_tensor_layout(tCtAcc_base)
@@ -210,9 +241,10 @@ def epilogue_loop(
         tTR_gC[(None, None, None, 0, 0, 0, 0, 0)].shape, ACC_DTYPE
     )
     tTR_rC = cute.make_rmem_tensor(tTR_rAcc.shape, st.c_dtype)
-    # the biased chain: the output coordinates in the accumulator's partition, so element e of a fragment knows its column
+    # the biased and row-scaled chains: the output coordinates in the accumulator's partition, so element e of a fragment
+    # knows its column and row
     tTR_cC_all = None
-    if cutlass.const_expr(mBias is not None):
+    if cutlass.const_expr(tCcC_base is not None):
         tTR_cC_all = thr_t2r.partition_D(
             cute.flat_divide(transform_partitioned_tensor_layout(tCcC_base), epi_tile)
         )
@@ -327,7 +359,7 @@ def epilogue_loop(
         subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
         num_prev_subtiles = num_tiles_executed * subtile_cnt
         tTR_cC = None
-        if cutlass.const_expr(mBias is not None):
+        if cutlass.const_expr(tCcC_base is not None):
             tTR_cC = cute.group_modes(
                 tTR_cC_all[(None, None, None, None, None, *mnl)], 3, 5
             )  # this tile's coordinates per subtile
@@ -342,6 +374,10 @@ def epilogue_loop(
                     alpha,
                     mBias.shape[0],
                 )  # the chain's fp32 ops with the column's bias, once, after the fold
+            elif cutlass.const_expr(mAlpha is not None):
+                apply_chain_row_scaled(
+                    chain, mAlpha, tTR_cC[(None, None, None, s)], tTR_rAcc, row_mode
+                )  # mul.rn by the row's alpha, once, after the fold
             else:
                 apply_chain_pre_cvt(
                     chain, tTR_rAcc, alpha

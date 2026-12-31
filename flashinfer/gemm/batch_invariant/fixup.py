@@ -29,6 +29,8 @@ MAX_GRID_Y = 65535  # the hardware's grid.y limit; rows beyond it are strided ov
 
 
 class SplitKFixup:
+    row_alpha = False
+
     def __init__(self, C: int, out_dtype, chain: EpilogueChain):
         self.C, self.out_dtype, self.chain = C, out_dtype, chain
 
@@ -61,7 +63,7 @@ class SplitKFixup:
         bx, by, _ = cute.arch.block_idx()
         v = bx * THREADS + tidx
         alpha = None
-        if cutlass.const_expr(self.chain.scaled):
+        if cutlass.const_expr(self.chain.scaled and not self.row_alpha):
             if cutlass.const_expr(mSb is None):
                 alpha = mSa[0]  # the 4-bit classes: the caller's scalar as given
             else:
@@ -71,6 +73,10 @@ class SplitKFixup:
         if v < n_vec:
             n0 = v * VEC
             for m in cutlass.range(by, M, rows, unroll=1):
+                # A separate name: ``alpha`` must keep one type across this loop.
+                scale = alpha
+                if cutlass.const_expr(self.row_alpha):
+                    scale = mSa[m]  # the 4-bit classes' per-token scale
                 for j in cutlass.range_constexpr(VEC):
                     n = n0 + j
                     if n < N:
@@ -81,7 +87,7 @@ class SplitKFixup:
                         bias = None
                         if cutlass.const_expr(self.chain.biased):
                             bias = CuteF32.widen(mBias[n])
-                        mY[m, n] = self.chain.apply_pre(CuteF32, acc, alpha, bias).to(
+                        mY[m, n] = self.chain.apply_pre(CuteF32, acc, scale, bias).to(
                             mY.element_type
                         )
 
@@ -131,6 +137,12 @@ class SplitKFixupAlpha(SplitKFixup):
         )
 
 
+class SplitKFixupRowAlpha(SplitKFixupAlpha):
+    """:class:`SplitKFixupAlpha` with one ``alpha`` per output row (``mm_fp4``'s per-token scale, an (M,) fp32 tensor)."""
+
+    row_alpha = True
+
+
 class SplitKFixupBias(SplitKFixup):
     """The biased bf16 class's fixup: the chain ``add.rn bias`` of the output column, then ``cvt.rn``; the (N,) bf16 bias
     is one more operand."""
@@ -161,18 +173,22 @@ def get_fixup(
     scaled: bool = False,
     bias: bool = False,
     alpha_given: bool = False,
+    row_alpha: bool = False,
 ):
     """One fixup kernel per chunk count, output format and chain; M and N are runtime arguments. ``scaled``: the fp8
-    classes' chain (two per-tensor scales); ``alpha_given``: the 4-bit classes' chain (one scalar)."""
+    classes' chain (two per-tensor scales); ``alpha_given``: the 4-bit classes' chain (one scalar, or with ``row_alpha``
+    one per output row)."""
     assert not (scaled and bias) and not (alpha_given and (scaled or bias)), (
         "one chain per class"
     )
+    assert alpha_given or not row_alpha, "a per-row alpha is an alpha"
     out_dt = get_cutlass_dtype(out_dtype_name)
     chain = EpilogueChain.for_class(out_dtype_name, scaled or alpha_given, bias)
     name = jit.sanitize_symbol_name(
         f"splitk_fixup_C{C}_{out_dtype_name}"
         + ("_scaled" if scaled else "")
         + ("_alpha" if alpha_given else "")
+        + ("_row" if row_alpha else "")
         + ("_bias" if bias else "")
     )
 
@@ -209,10 +225,11 @@ def get_fixup(
             )
         if alpha_given:
             alpha_fake = cute.runtime.make_fake_tensor(
-                Float32, (1,), (1,), assumed_align=4
+                Float32, (sym_m if row_alpha else 1,), (1,), assumed_align=4
             )
+            fixup_cls = SplitKFixupRowAlpha if row_alpha else SplitKFixupAlpha
             return cute.compile(
-                SplitKFixupAlpha(C, out_dt, chain),
+                fixup_cls(C, out_dt, chain),
                 w_fake,
                 y_fake,
                 alpha_fake,

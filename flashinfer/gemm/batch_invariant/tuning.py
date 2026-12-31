@@ -38,7 +38,6 @@ from .api import (
     CLASS_MXFP8,
     GEMM_FP8BS_API_OUT_DTYPES,
     MM_FP4_API_OUT_DTYPES,
-    MM_MXFP8_API_OUT_DTYPES,
     OUT_FMT_OF_DTYPE,
     _launch_bmm_fp8,
     _launch_fp8bs,
@@ -579,8 +578,8 @@ def mm_mxfp8_batch_invariant_auto(
     backend: str,
 ) -> torch.Tensor:
     """``flashinfer.mm_mxfp8(a, b, a_descale, b_descale, ..., batch_invariant=True)``: the MXFP8 class of the device's
-    architecture behind the FlashInfer API's autotuner (the block scales applied inside the instruction; bf16 or fp16
-    output; the 128x4 swizzled scale-factor layout only)."""
+    architecture behind the FlashInfer API's autotuner (the block scales applied inside the instruction; bf16, fp16
+    or fp32 output; the 128x4 swizzled scale-factor layout only)."""
     if backend != "auto":
         raise unsupported(
             CLASS_MXFP8,
@@ -595,7 +594,7 @@ def mm_mxfp8_batch_invariant_auto(
         )
     out_fresh = out is None
     a, sfa, sfb, out, M, N, K = prepare_mxfp8_operands(
-        a, b, a_descale, b_descale, out, out_dtype, MM_MXFP8_API_OUT_DTYPES
+        a, b, a_descale, b_descale, out, out_dtype
     )
     if M == 0:
         return out
@@ -647,8 +646,8 @@ def mm_fp4_batch_invariant_auto(
 ) -> torch.Tensor:
     """``flashinfer.mm_fp4(a, b, a_descale, b_descale, alpha, ..., batch_invariant=True)``: the NVFP4 (``use_nvfp4=True``)
     or MXFP4 class of the device's architecture and the weight shape behind the FlashInfer API's autotuner (the block
-    scales applied inside the instruction, the caller's scalar alpha applied once after the whole fold; bf16 or fp16
-    output; the 128x4 swizzled scale-factor layout only; a per-token alpha is not a class of the mode)."""
+    scales applied inside the instruction, the caller's scalar or per-token alpha applied once after the whole fold; bf16
+    or fp16 output; the 128x4 swizzled scale-factor layout only)."""
     if backend != "auto":
         raise unsupported(
             CLASS_FP4,
@@ -693,7 +692,8 @@ def mm_fp4_batch_invariant_auto(
         sm,
         fam,
         TUNING_CONFIG_MM_FP4["nvfp4" if use_nvfp4 else "mxfp4"],
-        [a, b, sfa, sfb, alpha, out],
+        # the epilogue's scale does not move the placements' order: one value keeps the profiled inputs valid at any M
+        [a, b, sfa, sfb, alpha[:1], out],
     )
     return _run_mx(
         a,

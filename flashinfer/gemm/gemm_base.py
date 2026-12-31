@@ -9503,7 +9503,8 @@ def mm_mxfp8(
     batch_invariant: bool
         ``True`` runs the batch-invariant MXFP8 GEMM class in place of the
         backends (requires ``backend="auto"``, the 128x4 swizzled scale layout
-        and bf16 / fp16 output): a row of the output is bit-identical whatever
+        and bf16 / fp16 / fp32 output; fp32 is the sum before any rounding to
+        the output type): a row of the output is bit-identical whatever
         the number of rows, the row's position in the batch or the
         configuration chosen, and the result is deterministic. Under autotuning
         the class's top configurations for the shape are profiled; all of them
@@ -11921,8 +11922,8 @@ def mm_fp4(
     batch_invariant: bool
         ``True`` runs the batch-invariant NVFP4 (``use_nvfp4=True``) or MXFP4
         GEMM class in place of the backends (requires ``backend="auto"``, the
-        128x4 swizzled scale layout, a scalar ``alpha`` and bf16 / fp16
-        output): a row of the output is bit-identical whatever the number of
+        128x4 swizzled scale layout, a scalar or per-token ``alpha`` and
+        bf16 / fp16 output): a row of the output is bit-identical whatever the number of
         rows, the row's position in the batch or the configuration chosen, and
         the result is deterministic. Under autotuning the class is profiled
         like a backend; any tactic computes the class. The receipt of the

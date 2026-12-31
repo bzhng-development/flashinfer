@@ -104,18 +104,19 @@ OUT_FMT_OF_DTYPE = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32:
 #: The fp8 classes' output dtypes: ``bmm_fp8``'s bf16 / fp16; fp32 on the one-product entry exposes the chain's input for tests.
 BMM_FP8_OUT_DTYPES = (torch.bfloat16, torch.float16)
 MM_FP8_OUT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-#: The MXFP8 class's output dtypes: ``mm_mxfp8``'s bf16 / fp16; fp32 on the direct entry exposes the chain's input for tests.
-MM_MXFP8_API_OUT_DTYPES = (torch.bfloat16, torch.float16)
+#: The MXFP8 class's output dtypes: ``mm_mxfp8``'s bf16 / fp16, and fp32 for a caller with fp32 ops of its own after the fold
+#: (a bias, say), which then rounds once.
 MM_MXFP8_OUT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-MM_FP4_API_OUT_DTYPES = MM_MXFP8_API_OUT_DTYPES
+#: The 4-bit classes' output dtypes: ``mm_fp4``'s bf16 / fp16; fp32 on the direct entry exposes the chain's input for tests.
+MM_FP4_API_OUT_DTYPES = (torch.bfloat16, torch.float16)
 MM_FP4_OUT_DTYPES = MM_MXFP8_OUT_DTYPES
 #: The mixed MX class's output dtypes: ``mm_mxfp8_mxfp4``'s bf16 / fp16; fp32 on the direct entry exposes the chain's input for tests.
-MM_MXW48_API_OUT_DTYPES = MM_MXFP8_API_OUT_DTYPES
+MM_MXW48_API_OUT_DTYPES = MM_FP4_API_OUT_DTYPES
 MM_MXW48_OUT_DTYPES = MM_MXFP8_OUT_DTYPES
 #: The block-scale fp8 class of :func:`flashinfer.gemm_fp8_nt_groupwise` (``scale_granularity_mnk = (1, 128, 128)``).
 CLASS_FP8BS = "gemm.e4m3.kblock128"
 GEMM_FP8BS_ARCHS = MM_BF16_ARCHS
-GEMM_FP8BS_API_OUT_DTYPES = MM_MXFP8_API_OUT_DTYPES
+GEMM_FP8BS_API_OUT_DTYPES = MM_FP4_API_OUT_DTYPES
 GEMM_FP8BS_OUT_DTYPES = MM_MXFP8_OUT_DTYPES
 _ONES: Dict[
     int, torch.Tensor
@@ -1128,7 +1129,6 @@ def prepare_mxfp8_operands(
     b_descale: torch.Tensor,
     out: Optional[torch.Tensor],
     out_dtype: torch.dtype,
-    out_dtypes: Tuple[torch.dtype, ...] = MM_MXFP8_OUT_DTYPES,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int, int]:
     """The MXFP8 class's typed checks for one product, shared by the direct entry and the autotuner entry: device and
     architecture, e4m3 A and B, 2-D shapes with matching K, K a multiple of 32 (one whole scale block, hence 16-byte TMA
@@ -1175,8 +1175,8 @@ def prepare_mxfp8_operands(
     _check_base(b, "B", cls)
     sfa = _flat_sf(a_descale, M, K, "a_descale", a.device, cls)
     sfb = _flat_sf(b_descale, N, K, "b_descale", a.device, cls)
-    if out_dtype not in out_dtypes:
-        raise unsupported(cls, f"out_dtype={out_dtype}", "bf16 or fp16 output")
+    if out_dtype not in MM_MXFP8_OUT_DTYPES:
+        raise unsupported(cls, f"out_dtype={out_dtype}", "bf16, fp16 or fp32 output")
     out = _prepare_out(out, M, N, out_dtype, a.device, cls)
     return a, sfa, sfb, out, M, N, K
 
@@ -1288,7 +1288,7 @@ def _run_mx(
 ) -> torch.Tensor:
     """The launch of the block-scaled classes for one product: ``b`` the weight as the API takes it, the (K, N) transpose of
     a row-major (N, K) tensor (in bytes for the 4-bit formats: (K / 2, N); the kernel reads its (N, K) view), the scale
-    buffers flat, ``alpha`` the 4-bit classes' scalar, ``out_fresh`` as in :func:`_run`. Four placements of one class: the
+    buffers flat, ``alpha`` the 4-bit classes' scalar or (M,) per-token scales, ``out_fresh`` as in :func:`_run`. Four placements of one class: the
     direct store (the unsplit class; the in-CTA chunk fold and the in-cluster split of the split class), the swapped decode
     record (the weights as the kernel's A, the tokens as its B, the output transposed: the block-scaled step is symmetric
     in its two operands) and the workspace split with the dense module's fixup (the fp32 partials folded in chunk order
@@ -1297,6 +1297,7 @@ def _run_mx(
     from .blocks.compile_blockscaled_mixed import get_compiled_blockscaled_mixed
     from .fixup import MAX_GRID_Y, get_fixup
 
+    row_alpha = alpha is not None and alpha.numel() != 1
     if not _accepts_mx(config, M, N, K, C, in_fmt):
         raise unsupported(
             cls,
@@ -1322,9 +1323,9 @@ def _run_mx(
         h = _handle(
             a.device,
             config,
-            ("mx", C > 1, in_fmt, out_fmt),
+            ("mx", C > 1, in_fmt, out_fmt, row_alpha),
             lambda fam: get_compiled_blockscaled(
-                config, C, in_fmt, out_fmt, family=fam
+                config, C, in_fmt, out_fmt, family=fam, row_alpha=row_alpha
             ),
         )
     # each operand's K extent in its own units (bytes for a 4-bit operand: the mixed classes' weight, both operands of the
@@ -1393,7 +1394,9 @@ def _run_mx(
         )  # the unscaled body: raw fp32 partials
     ws = ws.permute(1, 2, 0)  # chunk-major storage (C, M, N) viewed as (M, N, C)
     rows = min(M, MAX_GRID_Y)
-    get_fixup(C, out_fmt, alpha_given=alpha is not None)(ws, out, *extra, M, N, rows)
+    get_fixup(C, out_fmt, alpha_given=alpha is not None, row_alpha=row_alpha)(
+        ws, out, *extra, M, N, rows
+    )
     return out
 
 
@@ -1440,8 +1443,8 @@ def prepare_fp4_operands(
     architecture, packed-fp4 A ``(M, K / 2)`` row-major and B ``(K / 2, N)`` as the transpose of a row-major ``(N, K / 2)``
     weight (the block-scaled instruction takes K-major operands only), K a multiple of 32 (whole block scales of either
     format, 16-byte rows) and N of 8, the two scale-factor buffers (e4m3 per 16 elements for NVFP4, UE8M0 per 32 for
-    MXFP4, the 128x4 swizzled layout), ``alpha`` a 1-element fp32 tensor (None: 1.0; a per-token alpha is not a class of
-    the mode), the output's dtype / shape / layout (allocated when absent). Returns ``(a, b, sfa, sfb, alpha, out, M, N, K)``
+    MXFP4, the 128x4 swizzled layout), ``alpha`` a 1-element fp32 tensor (None: 1.0) or a contiguous (M,) one with the
+    scale of each row of A, the output's dtype / shape / layout (allocated when absent). Returns ``(a, b, sfa, sfb, alpha, out, M, N, K)``
     with the operands as uint8 views and the scale buffers flat."""
     cls = CLASS_FP4
     check_device(a.device, cls, MM_FP4_ARCHS)
@@ -1481,7 +1484,7 @@ def prepare_fp4_operands(
     base = "nvfp4" if use_nvfp4 else "mxfp4"
     sfa = _flat_sf(a_descale, M, K, "a_descale", a.device, cls, base)
     sfb = _flat_sf(b_descale, N, K, "b_descale", a.device, cls, base)
-    alpha = _alpha_tensor(alpha, a.device, cls)
+    alpha = _alpha_tensor(alpha, a.device, cls, rows=M)
     if out_dtype not in out_dtypes:
         raise unsupported(cls, f"out_dtype={out_dtype}", "bf16 or fp16 output")
     out = _prepare_out(out, M, N, out_dtype, a.device, cls)
@@ -1489,11 +1492,15 @@ def prepare_fp4_operands(
 
 
 def _alpha_tensor(
-    alpha: Optional[torch.Tensor], device: torch.device, cls: str
+    alpha: Optional[torch.Tensor],
+    device: torch.device,
+    cls: str,
+    rows: Optional[int] = None,
 ) -> torch.Tensor:
     """The chain's ``alpha`` as a 1-element fp32 tensor on the operands' device: the caller's (checked), or the cached 1.0 of
     the device when none is given (filled and synchronised once, so a reader on another stream never precedes the fill; a
-    fresh one under graph capture, where a cached fill would read 0 eagerly)."""
+    fresh one under graph capture, where a cached fill would read 0 eagerly). ``rows`` is A's row count where the class also
+    takes one ``alpha`` per row: those come back as the flat (rows,) tensor."""
     if alpha is None:
         key = device.index if device.index is not None else torch.cuda.current_device()
         if key in _ONES:
@@ -1513,15 +1520,16 @@ def _alpha_tensor(
             + (f" / dtype {alpha.dtype}" if isinstance(alpha, torch.Tensor) else ""),
             "a float32 tensor alpha",
         )
-    if alpha.numel() != 1:
+    if alpha.numel() not in (1, rows):
         raise unsupported(
             cls,
             f"an alpha of {alpha.numel()} elements",
-            "one scalar alpha (a per-token alpha is not a class of the mode)",
+            "one scalar alpha"
+            + ("" if rows is None else f" or one per row of A ({rows})"),
         )
     if alpha.device != device:
         raise unsupported(cls, "alpha on another device", "alpha on A's device")
-    return alpha.reshape(1)
+    return alpha.reshape(-1).contiguous()
 
 
 def fp4_format_for(
@@ -1567,7 +1575,8 @@ def mm_fp4_batch_invariant(
     ``C = chunks_for(N, K, fmt)`` is a function of the weight shape and the format only. :func:`flashinfer.mm_fp4`'s
     conventions: packed-fp4 ``a`` ``(M, K / 2)`` and ``b`` ``(K / 2, N)`` as the transpose of a row-major ``(N, K / 2)``
     weight, the 1-D swizzled scale buffers of :func:`flashinfer.nvfp4_quantize` / :func:`flashinfer.mxfp4_quantize`,
-    ``alpha`` the caller's 1-element fp32 tensor (one ``mul.rn``, once, after the whole fold), ``block_size`` 16 (NVFP4) /
+    ``alpha`` the caller's 1-element fp32 tensor, or an (M,) one with the scale of each row of A (one ``mul.rn``, once,
+    after the whole fold, so a row's bits are those of the scalar call with its own scale), ``block_size`` 16 (NVFP4) /
     32 (MXFP4), ``out_dtype`` bf16 / fp16 (fp32 exposes the fp32 chain input for tests). ``config``, ``chunks`` and
     ``workspace`` as in :func:`mm_bf16_batch_invariant`; ``in_fmt`` forces the class (tests). K is a multiple of 32; where
     it is not a multiple of the class's step (64, or 128 on SM107) the last step is partial: its padded values are TMA zero

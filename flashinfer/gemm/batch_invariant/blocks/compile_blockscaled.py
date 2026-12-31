@@ -23,7 +23,12 @@ import cutlass.cute as cute
 from ....batch_invariant import jit
 from ..generator import Knobs
 from ..spec import ALPHA_GIVEN, SF_ATOM_KBLOCKS, SF_ATOM_ROWS
-from .blockscaled import PLANS, BlockScaledGemm, ScaledBlockScaledGemm
+from .blockscaled import (
+    PLANS,
+    BlockScaledGemm,
+    RowScaledBlockScaledGemm,
+    ScaledBlockScaledGemm,
+)
 from .compile import (
     GRID_PLACEHOLDER,
     RASTER_PLACEHOLDER,
@@ -44,14 +49,17 @@ def kernel_name(
     in_fmt: str,
     out_fmt: str,
     enable_pdl: bool = False,
+    row_alpha: bool = False,
 ) -> str:
     """``C1``: a batch extent of one (the unsplit class, the in-cluster split whose factor the knobs' ``_ck`` carries);
     ``CL``: the split classes with the chunk count as the operands' dynamic batch extent; the knobs' ``describe_object()``
-    carries the swapped decode record and the in-CTA chunk fold; the dependent-launch variant is keyed ``_pdl``."""
+    carries the swapped decode record and the in-CTA chunk fold; the dependent-launch variant is keyed ``_pdl``, the chain
+    with one ``alpha`` per output row ``_ra``."""
     dyn_l = chunks > 1 and cfg.cluster_k == 1
     return jit.sanitize_symbol_name(
         f"{in_fmt}_{out_fmt}_bk_C{'L' if dyn_l else 1}_{object_record(cfg).describe_object()}"
         + ("_pdl" if enable_pdl else "")
+        + ("_ra" if row_alpha else "")
     )
 
 
@@ -70,25 +78,34 @@ def get_compiled_blockscaled(
     in_fmt: str,
     out_fmt: str = "bf16",
     family: str = "",
+    row_alpha: bool = False,
 ):
     """``kernel(a3, b3, sfa, sfb, c3, grid, swizzle, raster_m)`` for the format's class (``mxfp8`` / ``nvfp4`` / ``mxfp4``:
     the sm_100 / sm_103 instructions; ``mxfp8_k64`` / ``nvfp4_k128`` / ``mxfp4_k128``: the sm_107 ones), ``kernel(a3, b3,
-    sfa, sfb, c3, alpha, grid, swizzle, raster_m)`` for the 4-bit classes' direct stores (the alpha chain). The direct
+    sfa, sfb, c3, alpha, grid, swizzle, raster_m)`` for the 4-bit classes' direct stores (the alpha chain; ``row_alpha``:
+    ``alpha`` holds one scale per output row). The direct
     stores -- the unsplit class (L = 1), the in-cluster split (``cfg.cluster_k = chunks``: whole operands, the chunk fold
     in the cluster) and the in-CTA chunk fold (``cfg.cta_chunks``: the split class's ``(rows, Kc, C)`` operand views, the
     output with L = 1) -- convert in the epilogue; the fixed-chunk split (batch index = K chunk) stores fp32 partials that
     the dense module's fixup folds and converts. The trailing Int32 arguments and ``family`` are as for the dense kernels
     (``blocks/compile.py``): placements, never the bits."""
     return _compiled_blockscaled(
-        object_record(cfg), object_chunks(cfg, chunks), in_fmt, out_fmt, family
+        object_record(cfg),
+        object_chunks(cfg, chunks),
+        in_fmt,
+        out_fmt,
+        family,
+        row_alpha,
     )
 
 
 @functools.cache
 def _compiled_blockscaled(
-    cfg: Knobs, chunks: int, in_fmt: str, out_fmt: str, family: str
+    cfg: Knobs, chunks: int, in_fmt: str, out_fmt: str, family: str, row_alpha: bool
 ):
-    return compile_blockscaled(cfg, chunks, in_fmt, out_fmt, MODULE)
+    return compile_blockscaled(
+        cfg, chunks, in_fmt, out_fmt, MODULE, row_alpha=row_alpha
+    )
 
 
 def compile_blockscaled(
@@ -99,6 +116,7 @@ def compile_blockscaled(
     module: str,
     plan_cls=None,
     enable_pdl: bool = False,
+    row_alpha: bool = False,
 ):
     """The compile closure behind :func:`get_compiled_blockscaled`, in cache module ``module`` with the record's plan class
     (default: the format's in ``PLANS``; the mixed classes pass their own, the swapped records' with the operand formats
@@ -129,7 +147,9 @@ def compile_blockscaled(
     )
     out_dt = OUT_DT[out_fmt] if direct else cutlass.Float32
     oal = ALIGN[out_fmt] if direct else ALIGN["f32"]
-    name = kernel_name(cfg, chunks, in_fmt, out_fmt, enable_pdl)
+    # the partials of the workspace split carry no alpha of either form: one object
+    row_alpha = row_alpha and scaled
+    name = kernel_name(cfg, chunks, in_fmt, out_fmt, enable_pdl, row_alpha)
 
     def compile_fn(**compile_options):
         # the operands' batch extent: the K chunk of the split views, a runtime value (1 for the unsplit class and the
@@ -187,10 +207,14 @@ def compile_blockscaled(
         tail = (GRID_PLACEHOLDER, SWIZZLE_PLACEHOLDER, RASTER_PLACEHOLDER, stream_fake)
         if scaled:
             alpha_fake = cute.runtime.make_fake_tensor(
-                cutlass.Float32, (1,), (1,), assumed_align=4
+                cutlass.Float32,
+                (cute.sym_int(32) if row_alpha else 1,),
+                (1,),
+                assumed_align=4,
             )
+            gemm_cls = RowScaledBlockScaledGemm if row_alpha else ScaledBlockScaledGemm
             return cute.compile(
-                ScaledBlockScaledGemm(
+                gemm_cls(
                     cfg,
                     in_fmt,
                     body_out,

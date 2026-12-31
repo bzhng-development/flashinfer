@@ -443,7 +443,7 @@ def test_partial_last_step_reads_finite_scale_padding():
     out = bi_mm(a, b, sfa, sfb)
     assert torch.isfinite(out.float()).all()
     assert norm_rel_err(out, a, sfa, b.t(), sfb) <= 2.0**-8
-    f32 = mm_mxfp8_batch_invariant(a, b, sfa, sfb, out_dtype=torch.float32)
+    f32 = bi_mm(a, b, sfa, sfb, out_dtype=torch.float32)
     assert torch.equal(bits(f32.to(torch.bfloat16)), bits(out))
 
 
@@ -952,10 +952,10 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
         mm_mxfp8_batch_invariant(a.unsqueeze(0), b, sfa, sfb)
     # the public API hands batch-invariant calls to the class without running the backend checks: the class's typed
     # error (a ValueError, as before)
-    with pytest.raises(bi.BatchInvariantUnsupportedError, match="bf16 or fp16 output"):
-        bi_mm(a, b, sfa, sfb, out_dtype=torch.float32)
-    with pytest.raises(bi.BatchInvariantUnsupportedError, match="bf16 or fp16"):
-        auto(a, b, sfa, sfb, None, torch.float32, False, "auto")
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="fp32 output"):
+        bi_mm(a, b, sfa, sfb, out_dtype=torch.float64)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="fp32 output"):
+        auto(a, b, sfa, sfb, None, torch.float64, False, "auto")
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="out"):
         mm_mxfp8_batch_invariant(
             a,
