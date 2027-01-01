@@ -25,10 +25,12 @@ from flashinfer import batch_invariant as bi
 from flashinfer.autotuner import AutoTuner, autotune
 from flashinfer.gemm.batch_invariant import tuning
 from flashinfer.gemm.batch_invariant.api import (
+    MM_MXFP8_API_OUT_DTYPES,
     MM_MXFP8_ARCHS,
     mm_mxfp8_batch_invariant,
     mx_format_for,
     part_of,
+    prepare_mxfp8_operands,
 )
 from flashinfer.gemm.batch_invariant.blocks.operands import can_implement
 from flashinfer.gemm.batch_invariant.generator import (
@@ -924,6 +926,22 @@ def test_public_path_equals_the_class_entry_and_checks_caller_buffers(M, N, K):
         bi.BatchInvariantUnsupportedError, match="A overlapping the output"
     ):
         bi_mm(alias_a, b, sfa, sfb, out=alias_out)
+
+
+@needs_device
+def test_prepare_honors_the_callers_output_restriction():
+    a, sfa = adv_mx(16, 4096, 121)
+    b, sfb = weight(128, 4096, 122)
+    args = a, b, sfa, sfb, None
+    prepared = prepare_mxfp8_operands(*args, torch.float32)
+    assert prepared[3].dtype == torch.float32
+    for od in (torch.float16, torch.bfloat16):
+        out = prepare_mxfp8_operands(*args, od, MM_MXFP8_API_OUT_DTYPES)[3]
+        assert out.dtype == od
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="out_dtype"):
+        prepare_mxfp8_operands(*args, torch.float32, out_dtypes=MM_MXFP8_API_OUT_DTYPES)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="out_dtype"):
+        prepare_mxfp8_operands(*args, torch.float64, out_dtypes=(torch.float64,))
 
 
 @needs_device

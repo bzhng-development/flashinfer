@@ -622,6 +622,25 @@ def test_per_token_alpha_scales_each_row_like_its_scalar(M, N, K, nv):
 
 @needs_device
 @both_formats
+def test_per_token_alpha_layouts_and_empty_batch(nv):
+    M, N, K = 16, 128, 4096
+    a, sfa, ra = adv_fp4(M, K, 17, nv, span=1 if nv else 2)
+    b, sfb, _ = weight(N, K, 18, nv, span=1 if nv else 2)
+    scales = torch.linspace(0.3, 1.7, M * 2, device="cuda")[::2]
+    fold = direct(a, b, sfa, sfb, None, nv, out_dtype=torch.float32)
+    for alpha in (scales, scales[:, None], scales.view(4, 4).t()):
+        want = (fold * alpha.reshape(M, 1)).to(torch.bfloat16)
+        got = bi_mm(a, b, sfa, sfb, alpha, nv)
+        assert torch.equal(bits(got), bits(want))
+    for alpha in (scales[:0], scales[:1]):
+        out = bi_mm(a[:0], b, swizzle_sf(ra[:0]), sfb, alpha, nv)
+        assert out.shape == (0, N)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="one scalar alpha"):
+        bi_mm(a, b, sfa, sfb, scales[:-1], nv)
+
+
+@needs_device
+@both_formats
 @pytest.mark.parametrize("K", [96, 4128])
 def test_partial_last_step_reads_finite_scale_padding(K, nv):
     """K a multiple of 32 but not of the class's step: the last step is partial, its values TMA zero fill and its scales

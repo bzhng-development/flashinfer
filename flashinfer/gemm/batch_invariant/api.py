@@ -110,7 +110,10 @@ BMM_FP8_OUT_DTYPES = (torch.bfloat16, torch.float16)
 MM_FP8_OUT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 #: The MXFP8 class's output dtypes: ``mm_mxfp8``'s bf16 / fp16, and fp32 for a caller with fp32 ops of its own after the fold
 #: (a bias, say), which then rounds once.
-MM_MXFP8_OUT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+# Keep the previous caller-supplied restriction available. The public
+# batch-invariant path now also permits the FP32 fold as its output.
+MM_MXFP8_API_OUT_DTYPES = (torch.bfloat16, torch.float16)
+MM_MXFP8_OUT_DTYPES = (*MM_MXFP8_API_OUT_DTYPES, torch.float32)
 #: The 4-bit classes' output dtypes: ``mm_fp4``'s bf16 / fp16; fp32 on the direct entry exposes the chain's input for tests.
 MM_FP4_API_OUT_DTYPES = (torch.bfloat16, torch.float16)
 MM_FP4_OUT_DTYPES = MM_MXFP8_OUT_DTYPES
@@ -1137,6 +1140,7 @@ def prepare_mxfp8_operands(
     b_descale: torch.Tensor,
     out: Optional[torch.Tensor],
     out_dtype: torch.dtype,
+    out_dtypes: Tuple[torch.dtype, ...] = MM_MXFP8_OUT_DTYPES,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int, int]:
     """The MXFP8 class's typed checks for one product, shared by the direct entry and the autotuner entry: device and
     architecture, e4m3 A and B, 2-D shapes with matching K, K a multiple of 32 (one whole scale block, hence 16-byte TMA
@@ -1185,6 +1189,8 @@ def prepare_mxfp8_operands(
     sfb = _flat_sf(b_descale, N, K, "b_descale", a.device, cls)
     if out_dtype not in MM_MXFP8_OUT_DTYPES:
         raise unsupported(cls, f"out_dtype={out_dtype}", "bf16, fp16 or fp32 output")
+    if out_dtype not in out_dtypes:
+        raise unsupported(cls, f"out_dtype={out_dtype}", f"one of {out_dtypes}")
     out = _prepare_out(out, M, N, out_dtype, a.device, cls)
     return a, sfa, sfb, out, M, N, K
 

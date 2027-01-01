@@ -4,6 +4,8 @@ One launch covers the post-norm, the residual add and the next pre-norm of a dec
 ``flashinfer.norm.gemma_rmsnorm`` and ``gemma_fused_add_rmsnorm`` need two launches for.
 """
 
+import math
+
 import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
@@ -140,6 +142,21 @@ def _gather_pair_rmsnorm(
     )
 
 
+def _check_input(name, tensor, shape, device):
+    if tensor.dtype != torch.bfloat16:
+        raise TypeError(f"{name} must be bfloat16")
+    if tensor.shape != shape or not tensor.is_contiguous() or tensor.device != device:
+        raise ValueError(f"{name} must be contiguous with shape {shape} on {device}")
+
+
+def _check_eps(eps):
+    if not isinstance(eps, (float, int)) or isinstance(eps, bool):
+        raise TypeError("epsilon must be a real scalar")
+    if not math.isfinite(eps) or not 0 <= eps <= torch.finfo(torch.float32).max:
+        raise ValueError("epsilon must be nonnegative and finite in float32")
+    return float(eps)
+
+
 def bi_rmsnorm(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -149,38 +166,48 @@ def bi_rmsnorm(
     post_add: torch.Tensor | None = None,
     next_offset: tuple[torch.Tensor, float] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """With a following offset norm, return both the residual and the normalized input."""
-    assert x.is_cuda and torch.cuda.get_device_capability(x.device)[0] == 10
-    assert x.shape[-1] == 6656 and x.numel() < 2**31
-    assert x.dtype == weight.dtype == torch.bfloat16
-    assert weight.shape == (6656,) and weight.device == x.device
-    assert x.is_contiguous() and weight.is_contiguous()
+    """Normalize contiguous BF16 rows of width 6656 on SM10x.
+
+    With a following offset norm, return both the updated residual and the
+    normalized input. All inputs share a device. Empty batches are valid.
+    """
+    if x.ndim == 0 or x.shape[-1] != 6656 or x.numel() >= 2**31:
+        raise ValueError("expected rows of width 6656 with 32-bit indexing")
+    if not isinstance(add_one, bool):
+        raise TypeError("add_one must be a bool")
+    _check_input("x", x, x.shape, x.device)
+    _check_input("weight", weight, (6656,), x.device)
+    eps = _check_eps(eps)
     if post_add is not None:
-        assert post_add.shape == x.shape and post_add.device == x.device
-        assert post_add.dtype == x.dtype and post_add.is_contiguous()
+        _check_input("post_add", post_add, x.shape, x.device)
     next_weight, next_eps, normalized = None, 0.0, None
     if next_offset is not None:
+        if post_add is None or not add_one:
+            raise ValueError("next_offset requires post_add and add_one=True")
         next_weight, next_eps = next_offset
-        assert post_add is not None and add_one
-        assert next_weight.shape == weight.shape and next_weight.is_contiguous()
-        assert next_weight.device == x.device and next_weight.dtype == x.dtype
+        _check_input("next_weight", next_weight, weight.shape, x.device)
+        next_eps = _check_eps(next_eps)
+    if not x.is_cuda or torch.cuda.get_device_capability(x.device)[0] != 10:
+        raise ValueError("bi_rmsnorm requires an SM10x CUDA device")
+    if next_offset is not None:
         normalized = torch.empty_like(x)
     out = torch.empty_like(x)
     rows = x.numel() // x.shape[-1]
     if rows:
-        _bi_rmsnorm[(rows,)](
-            x,
-            weight,
-            out,
-            post_add,
-            next_weight,
-            normalized,
-            x.shape[-1],
-            eps,
-            next_eps,
-            add_one,
-            x.shape[-1],
-            num_warps=4,
-            enable_fp_fusion=False,
-        )
+        with torch.cuda.device(x.device):
+            _bi_rmsnorm[(rows,)](
+                x,
+                weight,
+                out,
+                post_add,
+                next_weight,
+                normalized,
+                x.shape[-1],
+                eps,
+                next_eps,
+                add_one,
+                x.shape[-1],
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
     return out if normalized is None else (out, normalized)
